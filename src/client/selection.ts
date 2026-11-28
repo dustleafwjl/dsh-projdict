@@ -37,6 +37,8 @@ export interface SelectionSnapshot {
   turn: number | undefined
   /** 选区所在节点的可见文字，截到上限。 */
   messageText: string
+  /** 选区所在的对话节点。只在本插件内部使用，不进请求体。 */
+  node: Element
 }
 
 export type SelectionRejectReason =
@@ -104,6 +106,7 @@ export function readSelection(doc: Document = document): SelectionRead {
       sessionId: conversation?.getAttribute('data-conversation-session') ?? undefined,
       turn: toTurn(startNode.getAttribute('data-chat-turn')),
       messageText: ((startNode as HTMLElement).innerText ?? '').trim().slice(0, MAX_MESSAGE_TEXT_LENGTH),
+      node: startNode,
     },
   }
 }

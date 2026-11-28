@@ -75,11 +75,7 @@ export function placeEntry(selection: Rect, size: Size, viewport: Viewport): Pla
     VIEWPORT_MARGIN,
     viewport.width - VIEWPORT_MARGIN - size.width,
   )
-  return {
-    rect: { left, top: vertical.top, right: left + size.width, bottom: vertical.top + size.height },
-    side: vertical.side,
-    maxHeight: vertical.maxHeight,
-  }
+  return settle(left, size, vertical)
 }
 
 /** 浮窗：选区下方 12 像素、与选区左对齐，放不下翻到上方，整体夹回视口内。 */
@@ -90,8 +86,18 @@ export function placeWindow(selection: Rect, size: Size, viewport: Viewport): Pl
     VIEWPORT_MARGIN,
     viewport.width - VIEWPORT_MARGIN - size.width,
   )
+  return settle(left, size, vertical)
+}
+
+/** 组装结果。两侧都放不下完整高度时，矩形按可用高度收口，保证返回的矩形不压选区。 */
+function settle(
+  left: number,
+  size: Size,
+  vertical: { top: number; maxHeight: number; side: 'below' | 'above' },
+): Placement {
+  const height = Math.min(size.height, vertical.maxHeight)
   return {
-    rect: { left, top: vertical.top, right: left + size.width, bottom: vertical.top + size.height },
+    rect: { left, top: vertical.top, right: left + size.width, bottom: vertical.top + height },
     side: vertical.side,
     maxHeight: vertical.maxHeight,
   }

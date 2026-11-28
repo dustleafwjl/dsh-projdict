@@ -22,7 +22,6 @@ import { avoidOthers, placeEntry, type Rect, type Size, type Viewport } from './
 export const inject = ['slots']
 
 const OWN_UI_SELECTOR = '[data-dsh-projdict]'
-const CONVERSATION_SELECTOR = '[data-chat-flow]'
 
 /** 当前选区快照。事件监听写在 apply 里，组件通过订阅读取。 */
 let snapshot: SelectionSnapshot | null = null
@@ -58,11 +57,32 @@ function currentViewport(): Viewport {
   return { width: document.documentElement.clientWidth, height: window.innerHeight }
 }
 
+/** 宿主自己的选区入口面板（内置「引用」等入口挂在这里）。 */
+const INTERACTION_SURFACE_SELECTOR = '[data-text-interaction-surface]'
+
+function ancestorsOf(element: Element): Set<Element> {
+  const out = new Set<Element>()
+  for (let parent = element.parentElement; parent !== null; parent = parent.parentElement) out.add(parent)
+  return out
+}
+
 /**
  * 找出落点矩形上已有的其他浮层（比如另一个划词插件的气泡）。
- * 自己、自己的祖先、以及对话区里的内容都算正常，不算障碍。
+ * 算障碍的只有三类：宿主自己的选区入口面板、与本条目同处一个浮层的其他条目、应用主体之外的外来 DOM。
+ * 对话区里的内容、以及与对话区共用祖先的界面（输入框、标题栏等）都不算，否则入口会被排到视口外。
  */
-function findObstacles(rect: Rect, self: Element): Rect[] {
+function findObstacles(rect: Rect, self: Element, conversationRoot: Element): Rect[] {
+  const background = ancestorsOf(conversationRoot)
+  // 自己的祖先里不属于对话区祖先的那些：插槽包装与浮层本身。
+  const overlayAncestors = [...ancestorsOf(self)].filter(element => !background.has(element))
+  const isObstacle = (element: Element): boolean => {
+    if (element === self || element.contains(self) || self.contains(element)) return false
+    if (element === document.documentElement || element === document.body) return false
+    if (conversationRoot.contains(element)) return element.closest(INTERACTION_SURFACE_SELECTOR) !== null
+    if (overlayAncestors.some(ancestor => ancestor.contains(element))) return true
+    return ![...ancestorsOf(element)].some(ancestor =>
+      ancestor !== document.body && ancestor !== document.documentElement && ancestor.contains(conversationRoot))
+  }
   const points = [
     [(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2],
     [rect.left + 1, rect.top + 1],
@@ -73,28 +93,17 @@ function findObstacles(rect: Rect, self: Element): Rect[] {
   const obstacles: Rect[] = []
   const considered = new Set<Element>()
   for (const [x, y] of points) {
-    const outermost = outermostForeignElement(document.elementsFromPoint(x, y), self)
-    if (outermost === null || considered.has(outermost)) continue
-    considered.add(outermost)
-    const box = outermost.getBoundingClientRect()
+    // elementsFromPoint 从最上层往下排；取第一个算障碍的元素，再沿父链取到最外层的同类元素。
+    const top = document.elementsFromPoint(x, y).find(isObstacle)
+    if (top === undefined) continue
+    let outer = top
+    for (let parent = top.parentElement; parent !== null && isObstacle(parent); parent = parent.parentElement) outer = parent
+    if (considered.has(outer)) continue
+    considered.add(outer)
+    const box = outer.getBoundingClientRect()
     obstacles.push({ left: box.left, top: box.top, right: box.right, bottom: box.bottom })
   }
   return obstacles
-}
-
-/** 从落点下的元素里取最上面的那个「外来浮层」：跳过自己与祖先、对话区内容，再沿父链取到最外层的同类元素。 */
-function outermostForeignElement(stack: Element[], self: Element): Element | null {
-  for (const element of stack) {
-    if (element === self || self.contains(element) || element.contains(self)) continue
-    if (element.closest(CONVERSATION_SELECTOR) !== null) continue
-    let outer = element
-    for (let parent = element.parentElement; parent !== null; parent = parent.parentElement) {
-      if (parent === document.body || parent.contains(self) || parent.closest(CONVERSATION_SELECTOR) !== null) break
-      outer = parent
-    }
-    return outer
-  }
-  return null
 }
 
 function entryStyle(rect: Rect | null): CSSProperties {
@@ -130,8 +139,9 @@ function EntryBubble() {
       return
     }
     const size: Size = { width: element.offsetWidth, height: element.offsetHeight }
-    const base = placeEntry(current.rect, size, currentViewport()).rect
-    setPlaced(avoidOthers(base, findObstacles(base, element), currentViewport()))
+    const viewport = currentViewport()
+    const base = placeEntry(current.rect, size, viewport).rect
+    setPlaced(avoidOthers(base, findObstacles(base, element, current.node), viewport))
   }, [current])
 
   if (current === null) return null
