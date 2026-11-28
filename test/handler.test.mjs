@@ -9,6 +9,14 @@ import {
   MAX_BODY_BYTES, ROUTE_PATH, createExplainHandler, parseExplainRequest, readJsonBody,
 } from '../lib/explain.js'
 import { EXPLAIN_PATH, readEventStream } from '../lib/client/api.js'
+import { resolveConfig } from '../lib/config.js'
+import {
+  copyWorkspace, createDeps, createFakeFs, createStubLlm, glossary, messagesFromTurns,
+  request, resultOf, runOnce,
+} from './support/workspace.mjs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 
 /** 假的宿主连接围栏，行为照宿主那道仿：要连接凭证、Origin 不得与 Host 不同、`null` 拒绝。 */
 const gate = {
@@ -215,4 +223,330 @@ test('DST-013 的通道部分：请求端断开时中止信号在 1 秒内触发
   const elapsed = Date.now() - started
   assert.equal(outcome, '处理函数已结束')
   assert.ok(elapsed < 1500, `处理函数应在断开后 1 秒内结束，实际 ${elapsed} 毫秒`)
+})
+
+// ===== 一次解释的集成测试 =====
+// 用假的文件服务、会话、工作目录与模型驱动 lib/explain.js 的 runExplain；
+// 文件服务以真实 fixture 为后端，断言打在事件里。
+
+/** 把 W1 绑定到一个假会话上，返回一次解释需要的全部假对象。 */
+function wired(root, turns, answer, options = {}) {
+  const fs = createFakeFs(options.fsOptions)
+  const session = messagesFromTurns(turns, root)
+  const llm = createStubLlm(answer, options.llmOptions)
+  const { deps, events } = createDeps({
+    sessions: { get: () => session },
+    workingDirectory: { get: () => root },
+    fs,
+    llm,
+    config: options.config,
+    switches: options.switches,
+  })
+  return { fs, session, llm, deps, events }
+}
+
+function sessionEntries(events) {
+  const meta = events.find(event => event.type === 'meta')
+  return (meta?.context?.entries ?? []).filter(entry => entry.kind === '会话近轮')
+}
+
+test('DST-008 解释 resolveWorkspaceScope：依据含定义位置与片段，来源是代码标识符，模型恰好调 1 次', async () => {
+  const root = copyWorkspace('W1')
+  const answer = '项目义：解析出工作区根目录与可写目录\n通用义：解析沙箱作用域的函数\n依据：1'
+  const wiredRun = wired(root, ['看一下 resolveWorkspaceScope'], answer)
+  await runOnce(wiredRun.deps, wiredRun.events, request('resolveWorkspaceScope'))
+  const result = resultOf(wiredRun.events)
+  assert.equal(result.kind, '代码标识符')
+  assert.equal(result.degraded, false)
+  assert.match(result.projectSense, /工作/)
+  const evidence = result.evidence.find(item => item.location === 'src/sandbox/scope.ts:41')
+  assert.ok(evidence, `依据里没有 src/sandbox/scope.ts:41：${JSON.stringify(result.evidence)}`)
+  assert.match(evidence.excerpt, /export function resolveWorkspaceScope/)
+  assert.equal(wiredRun.llm.calls.length, 1)
+  assert.equal(wiredRun.llm.calls[0].purpose, 'dsh-projdict.explain')
+  // meta 带上本次生效的界面配置，Client 据此决定点击浮窗外是否关闭。
+  assert.equal(wiredRun.events.find(event => event.type === 'meta').config.closeOnOutsideClick, true)
+})
+
+test('DST-009 检索超时：1500 到 1800 毫秒之间返回，降级为「检索超时」，元文件与会话近轮仍在', async () => {
+  const root = copyWorkspace('W1')
+  const answer = '项目义：解析工作区\n通用义：一个函数\n依据：1'
+  const wiredRun = wired(root, ['看一下 resolveWorkspaceScope'], answer, {
+    switches: { retrievalDelayMs: 5000, echoContext: true },
+  })
+  const { elapsed } = await runOnce(wiredRun.deps, wiredRun.events, request('resolveWorkspaceScope'))
+  const result = resultOf(wiredRun.events)
+  assert.ok(elapsed >= 1500 && elapsed <= 1800, `实际 ${elapsed} 毫秒`)
+  assert.equal(result.degraded, true)
+  assert.equal(result.degradedReason, '检索超时')
+  const entries = wiredRun.events.find(event => event.type === 'meta').context.entries
+  assert.equal(entries.some(entry => entry.kind === '定义上下文'), false)
+  assert.equal(entries.some(entry => entry.kind === '项目元文件'), true)
+  assert.equal(entries.some(entry => entry.kind === '会话近轮'), true)
+})
+
+test('DST-010 检索失败：降级为「检索失败」，项目义与通用义仍有值', async () => {
+  const root = copyWorkspace('W1')
+  const answer = '项目义：解析工作区\n通用义：一个函数\n依据：1'
+  const wiredRun = wired(root, ['看一下 resolveWorkspaceScope'], answer, {
+    switches: { retrievalFail: true },
+  })
+  await runOnce(wiredRun.deps, wiredRun.events, request('resolveWorkspaceScope'))
+  const result = resultOf(wiredRun.events)
+  assert.equal(result.degradedReason, '检索失败')
+  assert.ok(result.projectSense.length > 0)
+  assert.ok(result.generalSense.length > 0)
+})
+
+test('DST-011 无工作区：四种请求都不读文件，依据只有 1 条最低项目锚点', async () => {
+  const root = copyWorkspace('W1')
+  const answer = '项目义：解析工作区\n通用义：一个函数\n依据：1'
+  const noWorkspaceCases = [
+    {
+      name: '会话标识查不到',
+      build: () => {
+        const fake = wired(root, ['看一下 resolveWorkspaceScope'], answer)
+        fake.deps.sessions = { get: () => undefined }
+        return fake
+      },
+    },
+    {
+      name: '会话存在但没有工作目录',
+      build: () => {
+        const fake = wired(root, ['看一下 resolveWorkspaceScope'], answer)
+        fake.deps.sessions = { get: () => ({ header: {}, deriveMessages: () => [] }) }
+        fake.deps.workingDirectory = { get: () => '' }
+        return fake
+      },
+    },
+    {
+      name: 'NO_WORKSPACE 开关',
+      build: () => wired(root, ['看一下 resolveWorkspaceScope'], answer, { switches: { noWorkspace: true } }),
+    },
+  ]
+  for (const testCase of noWorkspaceCases) {
+    const fake = testCase.build()
+    await runOnce(fake.deps, fake.events, request('resolveWorkspaceScope'))
+    const result = resultOf(fake.events)
+    assert.equal(result.degradedReason, '无工作区', testCase.name)
+    assert.equal(fake.fs.calls.readText.length, 0, `${testCase.name}：读了文件`)
+    assert.equal(fake.fs.calls.listDir.length, 0, `${testCase.name}：列了目录`)
+    assert.equal(result.evidence.length, 1, testCase.name)
+    assert.equal(result.evidence[0].type, '最低项目锚点', testCase.name)
+    assert.equal(result.evidence.some(item => item.type === '会话片段'), false, testCase.name)
+  }
+
+  // 请求体里额外带 cwd 与 glossaryPath：被丢弃，读取目标全部落在会话绑定的工作区里。
+  const strong = wired(root, ['看一下 resolveWorkspaceScope'], answer, { switches: { echoContext: true } })
+  const body = parseExplainRequest({
+    ...request('resolveWorkspaceScope'),
+    cwd: 'C:/elsewhere',
+    glossaryPath: '../outside.md',
+  })
+  await runOnce(strong.deps, strong.events, body)
+  const probe = createFakeFs()
+  const canonicalRoot = probe.processPath(await probe.resolve(root))
+  for (const candidate of [...strong.fs.calls.readText, ...strong.fs.calls.listDir]) {
+    assert.ok(
+      candidate === canonicalRoot || candidate.startsWith(`${canonicalRoot}${path.sep}`),
+      `读取落在工作区之外：${candidate}`,
+    )
+  }
+  // 与不带这两个字段时逐字段相同。
+  const baseline = wired(root, ['看一下 resolveWorkspaceScope'], answer, { switches: { echoContext: true } })
+  await runOnce(baseline.deps, baseline.events, parseExplainRequest(request('resolveWorkspaceScope')))
+  assert.deepEqual(resultOf(strong.events), resultOf(baseline.events))
+})
+
+test('DST-012 模型失败：只返回失败事件，不写主会话；模型挂起 30 到 31 秒后失败', async () => {
+  const root = copyWorkspace('W1')
+  const failing = wired(root, ['看一下 resolveWorkspaceScope'], '依据：1', { switches: { modelFail: true } })
+  const before = failing.session.deriveMessages().length
+  await runOnce(failing.deps, failing.events, request('resolveWorkspaceScope'))
+  assert.equal(failing.events.some(event => event.type === 'done'), false)
+  assert.deepEqual(failing.events.at(-1), { type: 'error', message: '解释失败' })
+  assert.equal(failing.session.deriveMessages().length, before)
+  assert.equal(failing.llm.calls.length, 0)
+
+  const stalled = wired(root, ['看一下 resolveWorkspaceScope'], '依据：1', { switches: { modelStall: true } })
+  const { elapsed } = await runOnce(stalled.deps, stalled.events, request('resolveWorkspaceScope'))
+  assert.ok(elapsed >= 30000 && elapsed <= 31000, `实际 ${elapsed} 毫秒`)
+  assert.deepEqual(stalled.events.at(-1), { type: 'error', message: '解释失败' })
+})
+
+test('DST-013 模型挂起时请求端断开：模型的中止信号在 1 秒内触发，处理函数在 1 秒内结束', async () => {
+  const root = copyWorkspace('W1')
+  const hanging = wired(root, ['看一下 resolveWorkspaceScope'], '', { llmOptions: { hang: true } })
+  const controller = new AbortController()
+  const running = runOnce(hanging.deps, hanging.events, request('resolveWorkspaceScope'), { signal: controller.signal })
+  await new Promise(resolve => setTimeout(resolve, 150))
+  const abortedAt = Date.now()
+  controller.abort()
+  await running
+  const elapsed = Date.now() - abortedAt
+  assert.ok(elapsed < 1000, `处理函数在断开后 ${elapsed} 毫秒才结束`)
+  assert.equal(hanging.llm.calls.length, 1)
+  assert.equal(hanging.llm.calls[0].signal.aborted, true)
+})
+
+test('DST-015 读取范围：越界术语表、指向外部的链接、同前缀兄弟目录都不读', async () => {
+  const root = copyWorkspace('W1')
+  const parent = path.dirname(root)
+  const outsideName = `outside-${path.basename(root)}.md`
+  const outside = path.join(parent, outsideName)
+  writeFileSync(outside, 'OUTSIDE-MARKER\n', 'utf8')
+
+  // 一：术语表路径越界。
+  const escape = wired(root, ['先过一个 lease 再写入'], '项目义：租约\n通用义：凭证\n依据：1', {
+    switches: { echoContext: true },
+    config: { glossaryPath: `../${outsideName}` },
+  })
+  await runOnce(escape.deps, escape.events, request('lease'))
+  assert.equal(escape.fs.calls.readText.includes(outside), false)
+  assert.equal(resultOf(escape.events).degraded, false)
+  assert.doesNotMatch(JSON.stringify(escape.events), /OUTSIDE-MARKER/)
+
+  // 二：工作区里一个条目的规范身份落在工作区之外（模拟指向外部的链接，不依赖平台是否允许创建符号链接）。
+  const linkedRoot = copyWorkspace('W1', { 'src/leak.ts': 'export const leak = 1\n' })
+  const linkedOutside = path.join(parent, `linked-${path.basename(linkedRoot)}.ts`)
+  writeFileSync(linkedOutside, 'export const OUTSIDE_MARKER = 2\n', 'utf8')
+  const linked = wired(linkedRoot, ['看一下 resolveWorkspaceScope'], '项目义：解析\n通用义：函数\n依据：1', {
+    switches: { echoContext: true },
+    fsOptions: {
+      canonicalOverrides: { [path.join(linkedRoot, 'src', 'leak.ts')]: linkedOutside },
+    },
+  })
+  await runOnce(linked.deps, linked.events, request('resolveWorkspaceScope'))
+  assert.equal(linked.fs.calls.readText.includes(linkedOutside), false)
+  assert.doesNotMatch(JSON.stringify(linked.events), /OUTSIDE_MARKER/)
+  assert.equal(resultOf(linked.events).degraded, false)
+
+  // 三：与工作区同前缀的兄弟目录。
+  const siblingName = `${path.basename(root)}-sibling`
+  const siblingDir = path.join(parent, siblingName)
+  await import('node:fs').then(fs => fs.mkdirSync(siblingDir, { recursive: true }))
+  writeFileSync(path.join(siblingDir, 'x.md'), 'SIBLING-MARKER\n', 'utf8')
+  const siblingRun = wired(root, ['先过一个 lease 再写入'], '项目义：租约\n通用义：凭证\n依据：1', {
+    switches: { echoContext: true },
+    config: { glossaryPath: `../${siblingName}/x.md` },
+  })
+  await runOnce(siblingRun.deps, siblingRun.events, request('lease'))
+  assert.equal(siblingRun.fs.calls.readText.some(candidate => candidate.startsWith(siblingDir)), false)
+  assert.doesNotMatch(JSON.stringify(siblingRun.events), /SIBLING-MARKER/)
+})
+
+test('DST-016 会话近轮：选区所在轮优先，其余从新到旧；W2、W3、W4 的元文件取法', async () => {
+  const root = copyWorkspace('W1')
+  const answer = '项目义：解析\n通用义：函数\n依据：1'
+  const sixMessages = [
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第一条' }] },
+    { role: 'user', source: { kind: 'user' }, content: [] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第三条' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '看一下 resolveWorkspaceScope' }] },
+    { role: 'user', source: { kind: 'user' }, content: [] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第六条' }] },
+  ]
+  const build = (recentTurns, selection, messageText) => {
+    const { deps, events } = createDeps({
+      sessions: { get: () => ({ header: { cwd: root }, deriveMessages: () => sixMessages }) },
+      workingDirectory: { get: () => root },
+      fs: createFakeFs(),
+      llm: createStubLlm(answer),
+      config: { recentTurns },
+      switches: { echoContext: true },
+    })
+    return runOnce(deps, events, request(selection, { messageText })).then(() => events)
+  }
+
+  const three = await build(3, 'resolveWorkspaceScope', '')
+  assert.deepEqual(sessionEntries(three).map(entry => entry.text), [
+    '看一下 resolveWorkspaceScope', '第六条', '第三条',
+  ])
+  const one = await build(1, 'resolveWorkspaceScope', '')
+  assert.deepEqual(sessionEntries(one).map(entry => entry.text), ['看一下 resolveWorkspaceScope'])
+  const fromFirst = await build(3, '第一条', '')
+  // 选区在第 1 条：选区轮占第 1 个名额，其余从新到旧是第 6、4 条（对应消息 1、6、4）。
+  assert.deepEqual(sessionEntries(fromFirst).map(entry => entry.text), ['第一条', '第六条', '看一下 resolveWorkspaceScope'])
+  const differing = await build(1, 'ZZZ', '客户端的这条消息')
+  assert.deepEqual(sessionEntries(differing).map(entry => entry.text), ['客户端的这条消息'])
+
+  const metaOf = async (fixture, selection) => {
+    const wsRoot = copyWorkspace(fixture)
+    const { deps, events } = createDeps({
+      sessions: { get: () => messagesFromTurns([selection], wsRoot) },
+      workingDirectory: { get: () => wsRoot },
+      fs: createFakeFs(),
+      llm: createStubLlm(answer),
+      switches: { echoContext: true },
+    })
+    await runOnce(deps, events, request(selection))
+    const meta = events.find(event => event.type === 'meta')
+    return { entries: meta.context.entries, result: resultOf(events) }
+  }
+  const w2 = await metaOf('W2', '看一下 resolveWorkspaceScope')
+  assert.deepEqual(w2.entries.filter(entry => entry.kind === '项目元文件').map(entry => entry.location), ['README', 'pyproject.toml'])
+  const w3 = await metaOf('W3', '看一下 resolveWorkspaceScope')
+  assert.deepEqual(w3.entries.filter(entry => entry.kind === '项目元文件').map(entry => entry.location), ['README.md'])
+  const w4 = await metaOf('W4', '看一下 resolveWorkspaceScope')
+  assert.equal(w4.entries.some(entry => entry.kind === '项目元文件'), false)
+  assert.equal(w4.result.degraded, false)
+})
+
+test('DST-017 定义检索与引用检索：loadConfig 只有引用，doesNotExistAnywhere 都没有', async () => {
+  const root = copyWorkspace('W1')
+  const build = (selection) => {
+    const { deps, events } = createDeps({
+      sessions: { get: () => messagesFromTurns([`${selection} 是什么`], root) },
+      workingDirectory: { get: () => root },
+      fs: createFakeFs(),
+      llm: createStubLlm('项目义：一个函数\n通用义：函数\n依据：1'),
+      switches: { echoContext: true },
+    })
+    return runOnce(deps, events, request(selection)).then(() => events)
+  }
+  const referenced = await build('loadConfig')
+  const referencedResult = resultOf(referenced)
+  assert.equal(referencedResult.degraded, false)
+  assert.ok(referencedResult.evidence.some(item => item.location === 'src/runner.ts:12'))
+
+  const missing = await build('doesNotExistAnywhere')
+  const missingEntries = missing.find(event => event.type === 'meta').context.entries
+  assert.equal(missingEntries.some(entry => entry.kind === '定义上下文'), false)
+  assert.equal(resultOf(missing).degraded, false)
+})
+
+test('DST-019 术语表命中优先；G3 解析失败时降级但两层文字仍有值', async () => {
+  const withG1 = copyWorkspace('W1', { '.dsh/glossary.md': glossary('G1') })
+  const g1 = wired(withG1, ['这里的 token 什么时候过期'], '项目义：认证模块签发的访问凭证\n通用义：文本单元或凭证\n依据：1')
+  await runOnce(g1.deps, g1.events, request('token'))
+  const g1Result = resultOf(g1.events)
+  assert.equal(g1Result.kind, '文档术语')
+  assert.equal(g1Result.degraded, false)
+  assert.match(g1Result.projectSense, /访问凭证/)
+  assert.equal(g1Result.evidence[0].location, '.dsh/glossary.md')
+  assert.match(g1.llm.calls[0].messages[0].content[0].text, /访问凭证/)
+
+  const withG3 = copyWorkspace('W1', { '.dsh/glossary.md': glossary('G3') })
+  const g3 = wired(withG3, ['先过一个 lease 再写入'], '项目义：写入前取得的租约\n通用义：租约\n依据：1')
+  await runOnce(g3.deps, g3.events, request('lease'))
+  const g3Result = resultOf(g3.events)
+  assert.equal(g3Result.degraded, true)
+  assert.equal(g3Result.degradedReason, '术语表解析失败')
+  assert.ok(g3Result.projectSense.length > 0)
+  assert.ok(g3Result.generalSense.length > 0)
+})
+
+test('DST-020 报错日志只带基线上下文，无效词条不参与命中', async () => {
+  const withG4 = copyWorkspace('W1', { '.dsh/glossary.md': glossary('G4') })
+  const sample = "TypeError: Cannot read properties of undefined (reading 'map')"
+  const run = wired(withG4, [sample], '项目义：空值上取了属性\n通用义：运行时类型错误\n依据：1', {
+    switches: { echoContext: true },
+  })
+  await runOnce(run.deps, run.events, request(sample))
+  const result = resultOf(run.events)
+  assert.equal(result.kind, '报错日志')
+  assert.equal(result.degraded, false)
+  const entries = run.events.find(event => event.type === 'meta').context.entries
+  assert.equal(entries.some(entry => entry.kind === '定义上下文'), false)
+  assert.equal(entries.some(entry => entry.kind === '术语表'), false)
 })

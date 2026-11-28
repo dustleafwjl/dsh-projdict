@@ -21,6 +21,24 @@ export interface Evidence {
   excerpt?: string
 }
 
+/** 注入的项目上下文条目。`id` 是提示词里的编号，模型的依据行按它引用。 */
+export type ContextEntryKind = '术语表' | '定义上下文' | '项目元文件' | '会话近轮'
+
+export interface ContextEntry {
+  /** 从 1 开始的连续编号。 */
+  id: number
+  kind: ContextEntryKind
+  /** 术语表：术语表相对路径；定义上下文：相对路径加行号；项目元文件：文件名；会话近轮：轮次序号。 */
+  location: string
+  text: string
+}
+
+/** 测试开关 ECHO_CONTEXT 打开时附在响应里的上下文回显。 */
+export interface ContextEcho {
+  entries: ContextEntry[]
+  estimatedTokens: number
+}
+
 /** 一次解释的结果。 */
 export interface ExplainResult {
   /** 选中内容。 */
@@ -55,6 +73,10 @@ export type ExplainEvent =
       degradedReason?: DegradedReason
       /** 当前工作区；无工作区时为空。 */
       workspace: { name: string; path: string } | null
+      /** 本次解释生效的界面配置，Host 在每次解释时带上，配置改动无需重启即可生效。 */
+      config?: { closeOnOutsideClick: boolean }
+      /** 只在测试开关 ECHO_CONTEXT 打开时出现。 */
+      context?: ContextEcho
     }
   | { type: 'sense'; delta: string }
   | { type: 'general'; delta: string }

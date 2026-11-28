@@ -10,9 +10,10 @@ export const MAX_SELECTION_LENGTH = 2000
 /** 随请求带上的所在消息文字的上限。 */
 export const MAX_MESSAGE_TEXT_LENGTH = 2000
 
+import { sessionIdAt } from './session.ts'
+
 /** 对话节点（一条消息或一个部分）的容器。 */
 export const CHAT_NODE_SELECTOR = '[data-chat-flow-key]'
-const CONVERSATION_SELECTOR = '[data-conversation-session]'
 const OWN_UI_SELECTOR = '[data-dsh-projdict]'
 const EDITABLE_SELECTOR = 'input, textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]'
 const CODE_SELECTOR = 'pre, code'
@@ -96,9 +97,7 @@ export function readSelection(doc: Document = document): SelectionRead {
 
   const rect = range.getBoundingClientRect()
   if (rect.width === 0 && rect.height === 0) return { ok: false, reason: 'empty' }
-  const conversation = startNode.closest(CONVERSATION_SELECTOR)
-  // 取不到会话标识就不出入口：工作区根要由 Host 从会话标识取，没有它就无从解释（plan 的 K4）。
-  const sessionId = conversation?.getAttribute('data-conversation-session') ?? ''
+  const sessionId = sessionIdAt(startNode)
   if (sessionId === '') return { ok: false, reason: 'outside-conversation' }
   return {
     ok: true,

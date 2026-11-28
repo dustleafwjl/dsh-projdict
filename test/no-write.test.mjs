@@ -59,3 +59,18 @@ test('DST-018 检查器自身有效：对正例报出，对反例放行', () => 
   assert.equal(count('const renameThing = 1; rename(x)', 'rename'), 2)
   assert.equal(count('const renamed = 1', 'rename'), 1)
 })
+
+test('插件独立：清单、依赖与全部构建产物里都没有 dsh-loupe', () => {
+  const root = fileURLToPath(new URL('../', import.meta.url))
+  const manifest = JSON.parse(readFileSync(`${root}package.json`, 'utf8'))
+  const dependencyGroups = ['dependencies', 'peerDependencies', 'devDependencies', 'optionalDependencies']
+  for (const group of dependencyGroups) {
+    const deps = manifest[group] ?? {}
+    assert.equal('dsh-loupe' in deps, false, `package.json 的 ${group} 里有 dsh-loupe`)
+  }
+  // 构建产物里不得出现 dsh-loupe 的模块导入，说明运行时不加载它。
+  const artifacts = [...hostArtifacts(), clientArtifact()]
+  for (const file of artifacts) {
+    assert.equal(/(?:require\(|from\s*)["']dsh-loupe["']/.test(file.text), false, `${file.name} 导入了 dsh-loupe`)
+  }
+})

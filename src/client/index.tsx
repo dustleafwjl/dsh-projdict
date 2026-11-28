@@ -2,9 +2,10 @@
  * dsh-projdict 的 Client 入口。
  *
  * 用户在对话区选中文字并松开后，选区下方出现「项目义」入口；此时不发任何请求。
- * 点击入口后向 Host 发起一次解释请求（事件流的展示在后续步骤接入）。
+ * 点击入口后向 Host 发起一次解释请求，浮窗进入加载态并展示事件流；ESC、关闭按钮、
+ * 点击浮窗外（可配置）都会关闭浮窗并中止在途请求。
  * 点击别处、页面滚动、窗口尺寸变化、选区消失时入口立即消失。
- * 入口是浮层，挂在宿主的 `shell.overlay` 插槽上。
+ * 入口与浮窗都是浮层，挂在宿主的 `shell.overlay` 插槽上。
  *
  * 入口不用 DSH 官方的选区入口（text-interaction）：核实发现它一次手势只出一个入口、
  * 滚动时不消失、位置不可控，满足不了规格 R-QUERY-002 与 R-QUERY-019（见 plan 的 K1）。
@@ -19,6 +20,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { readSelection, type SelectionSnapshot } from './selection.ts'
 import { requestExplanation } from './api.ts'
 import { avoidOthers, placeEntry, type Rect, type Size, type Viewport } from './placement.ts'
+import { FloatWindow, type PanelView } from './FloatWindow.tsx'
+import type { ExplainEvent, ExplainRequest } from '../shared.ts'
 
 /** `slots`：浮层插槽的注册服务。 */
 export const inject = ['slots']
@@ -27,11 +30,19 @@ const OWN_UI_SELECTOR = '[data-dsh-projdict]'
 
 /** 当前选区快照。事件监听写在 apply 里，组件通过订阅读取。 */
 let snapshot: SelectionSnapshot | null = null
+/** 当前浮窗。同一时刻只允许一个进行中的解释。 */
+interface ActivePanel {
+  view: PanelView
+  controller: AbortController
+  request: ExplainRequest
+}
+let panel: ActivePanel | null = null
+/** 「点击浮窗外关闭」配置，默认开启。 */
+let closeOnOutsideClick = true
+
 const subscribers = new Set<() => void>()
 
-function setSnapshot(next: SelectionSnapshot | null): void {
-  if (next === snapshot) return
-  snapshot = next
+function notify(): void {
   for (const subscriber of [...subscribers]) subscriber()
 }
 
@@ -40,32 +51,109 @@ function subscribe(subscriber: () => void): () => void {
   return () => { subscribers.delete(subscriber) }
 }
 
+function setSnapshot(next: SelectionSnapshot | null): void {
+  if (next === snapshot) return
+  snapshot = next
+  notify()
+}
+
 function useSnapshot(): SelectionSnapshot | null {
   return useSyncExternalStore(subscribe, () => snapshot)
 }
 
-/** 进行中的请求。同一时刻只允许一个，进行中时再次激活入口不发起新请求。 */
-let pending: AbortController | null = null
+function usePanel(): ActivePanel | null {
+  return useSyncExternalStore(subscribe, () => panel)
+}
 
-/** 点击入口：入口已经消失，这里发起恰好一次解释。浮窗与失败态在后续步骤接入。 */
-function activate(current: SelectionSnapshot): void {
-  if (pending !== null) return
+function updatePanel(controller: AbortController, patch: Partial<PanelView>): void {
+  if (panel === null || panel.controller !== controller) return
+  panel = { ...panel, view: { ...panel.view, ...patch } }
+  notify()
+}
+
+function closePanel(): void {
+  if (panel === null) return
+  panel.controller.abort()
+  panel = null
+  notify()
+}
+
+function bodyOf(current: SelectionSnapshot): ExplainRequest {
+  return {
+    sessionId: current.sessionId,
+    text: current.text,
+    insideCodeBlock: current.insideCodeBlock,
+    messageText: current.messageText,
+  }
+}
+
+function onExplainEvent(event: ExplainEvent, controller: AbortController): void {
+  if (panel === null || panel.controller !== controller) return
+  switch (event.type) {
+    case 'meta':
+      // Host 每次解释都带当前配置：配置改动下一次解释即生效，不需要重启（R-UPDATE-001）。
+      if (typeof event.config?.closeOnOutsideClick === 'boolean') {
+        closeOnOutsideClick = event.config.closeOnOutsideClick
+      }
+      updatePanel(controller, { degradedReason: event.degradedReason })
+      return
+    case 'sense':
+      updatePanel(controller, { sense: panel.view.sense + event.delta })
+      return
+    case 'general':
+      updatePanel(controller, { general: panel.view.general + event.delta })
+      return
+    case 'done':
+      updatePanel(controller, {
+        phase: 'ready',
+        kind: event.result.kind,
+        degradedReason: event.result.degradedReason,
+        sense: event.result.projectSense,
+        general: event.result.generalSense,
+        result: event.result,
+      })
+      return
+    case 'error':
+      updatePanel(controller, { phase: 'failed' })
+      return
+    default:
+      return
+  }
+}
+
+function startExplanation(request: ExplainRequest, selection: Rect): void {
+  closePanel()
   const controller = new AbortController()
-  pending = controller
-  void requestExplanation(
-    {
-      sessionId: current.sessionId,
-      text: current.text,
-      insideCodeBlock: current.insideCodeBlock,
-      messageText: current.messageText,
+  panel = {
+    controller,
+    request,
+    view: {
+      text: request.text,
+      selection,
+      phase: 'loading',
+      kind: undefined,
+      degradedReason: undefined,
+      sense: '',
+      general: '',
+      result: null,
+      expanded: false,
     },
-    () => {},
+  }
+  notify()
+  void requestExplanation(
+    request,
+    event => onExplainEvent(event, controller),
     controller.signal,
   )
-    .catch(() => {})
-    .finally(() => {
-      if (pending === controller) pending = null
+    .catch(() => {
+      if (!controller.signal.aborted) updatePanel(controller, { phase: 'failed' })
     })
+}
+
+/** 点击入口：入口已经消失，这里发起恰好一次解释；有加载中的浮窗时不重复发起。 */
+function activate(current: SelectionSnapshot): void {
+  if (panel !== null && panel.view.phase === 'loading') return
+  startExplanation(bodyOf(current), current.rect)
 }
 
 function insideOwnUi(target: EventTarget | null): boolean {
@@ -146,7 +234,7 @@ function entryStyle(rect: Rect | null): CSSProperties {
 }
 
 /** 「项目义」入口。先隐形渲染量出尺寸，定位并避让之后再显示。 */
-function EntryBubble() {
+function EntryBubble(): React.ReactElement | null {
   const current = useSnapshot()
   const ref = useRef<HTMLButtonElement>(null)
   const [placed, setPlaced] = useState<Rect | null>(null)
@@ -183,9 +271,34 @@ function EntryBubble() {
   )
 }
 
-export function apply(ctx: ClientContext): void {
+/** 浮窗宿主：把模块状态接到浮窗组件上。 */
+function WindowHost(): React.ReactElement | null {
+  const active = usePanel()
+  if (active === null) return null
+  return (
+    <FloatWindow
+      panel={active.view}
+      onClose={closePanel}
+      onRetry={() => {
+        const current = active
+        startExplanation(current.request, current.view.selection)
+      }}
+      onToggleExpand={() => {
+        if (panel !== null) updatePanel(panel.controller, { expanded: !panel.view.expanded })
+      }}
+    />
+  )
+}
+
+export interface ClientConfig {
+  /** 「点击浮窗外关闭」，默认开启。 */
+  closeOnOutsideClick?: boolean
+}
+
+export function apply(ctx: ClientContext, config?: ClientConfig): void {
+  if (typeof config?.closeOnOutsideClick === 'boolean') closeOnOutsideClick = config.closeOnOutsideClick
   ctx.effect(() => {
-    const clear = (): void => setSnapshot(null)
+    const clearEntry = (): void => setSnapshot(null)
     const refresh = (): void => {
       const read = readSelection(document)
       setSnapshot(read.ok ? read.value : null)
@@ -196,24 +309,34 @@ export function apply(ctx: ClientContext): void {
       window.setTimeout(refresh, 0)
     }
     const onPointerDown = (event: Event): void => {
-      if (!insideOwnUi(event.target)) clear()
+      if (insideOwnUi(event.target)) return
+      clearEntry()
+      if (closeOnOutsideClick) closePanel()
     }
     const onSelectionChange = (): void => {
-      if (document.getSelection()?.isCollapsed !== false) clear()
+      if (document.getSelection()?.isCollapsed !== false) clearEntry()
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      clearEntry()
+      closePanel()
     }
     const host = window
     document.addEventListener('mouseup', onMouseUp, true)
     document.addEventListener('pointerdown', onPointerDown, true)
-    document.addEventListener('scroll', clear, true)
+    document.addEventListener('scroll', clearEntry, true)
     document.addEventListener('selectionchange', onSelectionChange)
-    host.addEventListener('resize', clear)
+    document.addEventListener('keydown', onKeyDown, true)
+    host.addEventListener('resize', clearEntry)
     return () => {
       document.removeEventListener('mouseup', onMouseUp, true)
       document.removeEventListener('pointerdown', onPointerDown, true)
-      document.removeEventListener('scroll', clear, true)
+      document.removeEventListener('scroll', clearEntry, true)
       document.removeEventListener('selectionchange', onSelectionChange)
-      host.removeEventListener('resize', clear)
-      clear()
+      document.removeEventListener('keydown', onKeyDown, true)
+      host.removeEventListener('resize', clearEntry)
+      clearEntry()
+      closePanel()
     }
   })
 
@@ -223,5 +346,11 @@ export function apply(ctx: ClientContext): void {
     order: 90,
     label: '项目词典',
   }, EntryBubble))
-}
 
+  ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+    name: 'shell.overlay',
+    id: 'dsh-projdict-window',
+    order: 91,
+    label: '项目义浮窗',
+  }, WindowHost))
+}
