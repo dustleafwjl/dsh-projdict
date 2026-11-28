@@ -1,0 +1,9 @@
+# dsh-projdict bundle patch — 把插件行插进 profile 的组合里。
+#
+# 这一行不需要必填配置：五项配置都有默认值。用户层可以按 id（`projdict`）覆盖这一行，同 id 的行以用户层为准。
+#
+# 安装：`dsh plugin --profile <名字> add <包名或本地路径>`。
+- insert:
+    - id: projdict
+      # 必须与 package.json 的 `name` 一致。
+      name: 'dsh-projdict'

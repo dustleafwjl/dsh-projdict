@@ -1,0 +1,61 @@
+// DST-018：构建产物里没有写操作与浏览器本地存储（静态检查）。
+// 对应规格 R-COMMON-003（解释不落盘）与 AC-008。
+// 工作目录：containers/dsh-projdict（先 pnpm build，再 pnpm test）。
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+const LIB = fileURLToPath(new URL('../lib/', import.meta.url))
+
+/** Host 产物：lib 顶层的 .js 文件。lib/client/ 与 lib/client.js 属于 Client。 */
+function hostArtifacts() {
+  return readdirSync(LIB, { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith('.js'))
+    .map(entry => ({ name: `lib/${entry.name}`, text: readFileSync(`${LIB}${entry.name}`, 'utf8') }))
+}
+
+function clientArtifact() {
+  return { name: 'lib/client.js', text: readFileSync(`${LIB}client.js`, 'utf8') }
+}
+
+/** `node:fs`、`node:fs/promises` 这类文件模块的导入，ESM 与 require 两种写法都算。 */
+const FS_IMPORT = /["']node:fs(?:[/-][a-z]+)?["']/
+const HOST_WRITE_CALLS = ['writeText', 'writeBytes', 'editText', 'deleteFile', 'mkdir', 'rename']
+const CLIENT_STORAGE = ['localStorage', 'sessionStorage', 'indexedDB']
+
+function count(text, word) {
+  return text.split(word).length - 1
+}
+
+test('DST-018 Host 产物：没有 node:fs 导入，六类写操作调用各 0 处', () => {
+  const files = hostArtifacts()
+  assert.ok(files.length > 0, '没有找到 Host 产物，先执行 pnpm build')
+  assert.ok(files.some(file => file.name === 'lib/index.js'), 'Host 入口 lib/index.js 不存在')
+  for (const file of files) {
+    assert.equal(FS_IMPORT.test(file.text), false, `${file.name} 导入了 node:fs`)
+    for (const call of HOST_WRITE_CALLS) {
+      assert.equal(count(file.text, call), 0, `${file.name} 出现了 ${call}`)
+    }
+  }
+})
+
+test('DST-018 Client 产物：localStorage、sessionStorage、indexedDB 各 0 处', () => {
+  const client = clientArtifact()
+  for (const storage of CLIENT_STORAGE) {
+    assert.equal(count(client.text, storage), 0, `${client.name} 出现了 ${storage}`)
+  }
+})
+
+test('DST-018 检查器自身有效：对正例报出，对反例放行', () => {
+  // 正例必须被识别，否则上面两条断言只是空转。
+  assert.equal(FS_IMPORT.test('import { readFileSync } from "node:fs"'), true)
+  assert.equal(FS_IMPORT.test("import { readFile } from 'node:fs/promises'"), true)
+  assert.equal(FS_IMPORT.test('const fs = require("node:fs")'), true)
+  // 反例：Host 会用到的非文件模块不算。
+  assert.equal(FS_IMPORT.test('from "node:http"'), false)
+  assert.equal(FS_IMPORT.test('from "node:path"'), false)
+  assert.equal(count('const renameThing = 1; rename(x)', 'rename'), 2)
+  assert.equal(count('const renamed = 1', 'rename'), 1)
+})

@@ -1,0 +1,10 @@
+# 依赖目录与构建产物
+node_modules/
+lib/
+*.tsbuildinfo
+
+# 本地文件
+.env
+.env.*
+.DS_Store
+Thumbs.db
