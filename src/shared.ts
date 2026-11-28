@@ -1,0 +1,62 @@
+/**
+ * 两端共用的类型。只有类型，编译后不产生运行时代码。
+ *
+ * 枚举值直接用规格里的中文取值，界面照原样显示。
+ */
+
+/** 来源类型。 */
+export type SourceKind = '报错日志' | '代码标识符' | '文档术语' | '自然语言'
+
+/** 降级原因。 */
+export type DegradedReason = '检索超时' | '检索失败' | '无工作区' | '术语表解析失败' | '依据不可核对'
+
+/** 依据的类型。 */
+export type EvidenceType = '文件' | '会话片段' | '最低项目锚点'
+
+export interface Evidence {
+  type: EvidenceType
+  /** 文件：工作区相对路径加行号；会话片段：来源轮次序号；最低项目锚点：工作区名与路径。 */
+  location: string
+  /** 取自本次注入的项目上下文，不超过 300 字符。 */
+  excerpt?: string
+}
+
+/** 一次解释的结果。 */
+export interface ExplainResult {
+  /** 选中内容。 */
+  text: string
+  kind: SourceKind
+  /** 一句话，不超过 120 字。 */
+  projectSense: string
+  /** 一句话，不超过 120 字。 */
+  generalSense: string
+  /** 未降级时至少 1 条；降级为「无工作区」或「依据不可核对」时只剩最低项目锚点。 */
+  evidence: Evidence[]
+  degraded: boolean
+  /** 降级标记为「否」时不出现。 */
+  degradedReason?: DegradedReason
+}
+
+/** 解释请求的请求体。不含任何文件路径：工作区根由 Host 从会话标识自己取。 */
+export interface ExplainRequest {
+  sessionId: string
+  /** 去首尾空白后 1–2000 字符。 */
+  text: string
+  insideCodeBlock: boolean
+  /** 选区所在消息的文字，不超过 2000 字符。 */
+  messageText: string
+}
+
+/** 响应是 SSE，每条事件的 `event` 等于它的 `type`，`data` 是整个事件的 JSON。 */
+export type ExplainEvent =
+  | {
+      type: 'meta'
+      degraded: boolean
+      degradedReason?: DegradedReason
+      /** 当前工作区；无工作区时为空。 */
+      workspace: { name: string; path: string } | null
+    }
+  | { type: 'sense'; delta: string }
+  | { type: 'general'; delta: string }
+  | { type: 'done'; result: ExplainResult }
+  | { type: 'error'; message: string }

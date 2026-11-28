@@ -2,6 +2,7 @@
  * dsh-projdict 的 Client 入口。
  *
  * 用户在对话区选中文字并松开后，选区下方出现「项目义」入口；此时不发任何请求。
+ * 点击入口后向 Host 发起一次解释请求（事件流的展示在后续步骤接入）。
  * 点击别处、页面滚动、窗口尺寸变化、选区消失时入口立即消失。
  * 入口是浮层，挂在宿主的 `shell.overlay` 插槽上。
  *
@@ -16,6 +17,7 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { readSelection, type SelectionSnapshot } from './selection.ts'
+import { requestExplanation } from './api.ts'
 import { avoidOthers, placeEntry, type Rect, type Size, type Viewport } from './placement.ts'
 
 /** `slots`：浮层插槽的注册服务。 */
@@ -42,11 +44,28 @@ function useSnapshot(): SelectionSnapshot | null {
   return useSyncExternalStore(subscribe, () => snapshot)
 }
 
-/** 点击入口时的处理。浮窗在后续步骤接入，接入前先占住这个位置。 */
-let activator: ((current: SelectionSnapshot) => void) | null = null
+/** 进行中的请求。同一时刻只允许一个，进行中时再次激活入口不发起新请求。 */
+let pending: AbortController | null = null
 
-export function registerActivator(next: ((current: SelectionSnapshot) => void) | null): void {
-  activator = next
+/** 点击入口：入口已经消失，这里发起恰好一次解释。浮窗与失败态在后续步骤接入。 */
+function activate(current: SelectionSnapshot): void {
+  if (pending !== null) return
+  const controller = new AbortController()
+  pending = controller
+  void requestExplanation(
+    {
+      sessionId: current.sessionId,
+      text: current.text,
+      insideCodeBlock: current.insideCodeBlock,
+      messageText: current.messageText,
+    },
+    () => {},
+    controller.signal,
+  )
+    .catch(() => {})
+    .finally(() => {
+      if (pending === controller) pending = null
+    })
 }
 
 function insideOwnUi(target: EventTarget | null): boolean {
@@ -156,7 +175,7 @@ function EntryBubble() {
       onClick={() => {
         const taken = current
         setSnapshot(null)
-        activator?.(taken)
+        activate(taken)
       }}
     >
       项目义

@@ -31,8 +31,8 @@ export interface SelectionSnapshot {
   rect: Rect
   /** 选区是否落在代码块里。 */
   insideCodeBlock: boolean
-  /** 选区所在对话的会话标识；容器上没有时为空。 */
-  sessionId: string | undefined
+  /** 选区所在对话的会话标识，从对话容器的 data-conversation-session 读出。 */
+  sessionId: string
   /** 选区所在节点的轮次号；节点上没有时为空。 */
   turn: number | undefined
   /** 选区所在节点的可见文字，截到上限。 */
@@ -97,13 +97,16 @@ export function readSelection(doc: Document = document): SelectionRead {
   const rect = range.getBoundingClientRect()
   if (rect.width === 0 && rect.height === 0) return { ok: false, reason: 'empty' }
   const conversation = startNode.closest(CONVERSATION_SELECTOR)
+  // 取不到会话标识就不出入口：工作区根要由 Host 从会话标识取，没有它就无从解释（plan 的 K4）。
+  const sessionId = conversation?.getAttribute('data-conversation-session') ?? ''
+  if (sessionId === '') return { ok: false, reason: 'outside-conversation' }
   return {
     ok: true,
     value: {
       text,
       rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
       insideCodeBlock: start.closest(CODE_SELECTOR) !== null || end.closest(CODE_SELECTOR) !== null,
-      sessionId: conversation?.getAttribute('data-conversation-session') ?? undefined,
+      sessionId,
       turn: toTurn(startNode.getAttribute('data-chat-turn')),
       messageText: ((startNode as HTMLElement).innerText ?? '').trim().slice(0, MAX_MESSAGE_TEXT_LENGTH),
       node: startNode,
