@@ -8,6 +8,10 @@
  * - 第二道，本插件加严：Host 头的主机是回环地址且端口等于套接字的实际监听端口；Origin 存在时同此要求；
  *   Origin 为 `null` 拒绝；Sec-Fetch-Site 存在时必须是 same-origin。
  * 桌面版的请求经主进程转发、不带 Origin，靠第一道门的连接凭证放行。
+ *
+ * PD-02 体验改造（docs/features/PD-02-ux-polish/spec.md）：meta 事件提前带上来源类型（R-UX-004）；
+ * 模型流式输出经 stream.ts 切分后逐段下发（R-UX-002），done 仍是唯一权威结果；
+ * 失败事件按「哪一步、为什么、怎么继续」给出具体文案（R-UX-003）。
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -19,6 +23,7 @@ import {
 } from './context.ts'
 import { glossaryIndex, parseGlossary } from './glossary.ts'
 import { completeExplain, ModelFailure, type DefaultModelLike, type LlmLike } from './llm.ts'
+import { createSenseSplitter } from './stream.ts'
 import {
   resolveWorkspace, selectRecentTurns, sessionTurns,
   type SessionsLike, type WorkingDirectoryLike, type Workspace,
@@ -332,6 +337,7 @@ function emitMeta(
   emit: (event: ExplainEvent) => void,
   workspace: Workspace | null,
   degradedReason: DegradedReason | undefined,
+  kind: SourceKind,
   entries: readonly ContextEntry[],
   estimatedTokens: number,
   echoContext: boolean,
@@ -342,9 +348,21 @@ function emitMeta(
     degraded: degradedReason !== undefined,
     ...(degradedReason === undefined ? {} : { degradedReason }),
     workspace: workspace === null ? null : { name: workspace.name, path: workspace.path },
+    // 来源类型在模型调用前就已识别完，提前带给浮窗，加载中即可显示（R-UX-004）。
+    kind,
     config: { closeOnOutsideClick: config.closeOnOutsideClick },
     ...(echoContext ? { context: { entries: [...entries], estimatedTokens } } : {}),
   })
+}
+
+/** 失败态的具体说明（R-UX-003）：按「哪一步、为什么、怎么继续」写。aborted 不下发（请求已被客户端关闭）。 */
+export function modelErrorMessage(error: unknown): string | undefined {
+  if (error instanceof ModelFailure) {
+    if (error.kind === 'aborted') return undefined
+    if (error.kind === 'timeout') return '模型 30 秒内没有返回首字：通常是模型服务不可用或网络中断；可点「重试」再试一次。'
+    return '模型调用失败：请确认当前 profile 已配置默认模型；可点「重试」再试一次。'
+  }
+  return '解释通道出错：请求未完成；可点「重试」再试一次，仍失败请重启 DSH。'
 }
 
 async function modelAnswer(
@@ -352,6 +370,7 @@ async function modelAnswer(
   input: ExplainInput,
   system: string,
   prompt: string,
+  onDelta: ((delta: string) => void) | undefined,
 ): Promise<string> {
   return completeExplain({
     llm: deps.llm,
@@ -362,6 +381,7 @@ async function modelAnswer(
     switches: deps.switches,
     readStub: deps.readStub,
     ...(deps.modelTimeoutMs === undefined ? {} : { timeoutMs: deps.modelTimeoutMs }),
+    ...(onDelta === undefined ? {} : { onDelta }),
   })
 }
 
@@ -438,7 +458,7 @@ export async function runExplain(input: ExplainInput, deps: ExplainDeps): Promis
     estimatedTokens = assembled.estimatedTokens
   }
 
-  emitMeta(emit, workspace, degradedReason, entries, estimatedTokens, deps.switches.echoContext, deps.config)
+  emitMeta(emit, workspace, degradedReason, kind, entries, estimatedTokens, deps.switches.echoContext, deps.config)
 
   const { system, prompt } = buildPrompt({
     selection: request.text,
@@ -449,12 +469,24 @@ export async function runExplain(input: ExplainInput, deps: ExplainDeps): Promis
     recentTurns,
   })
 
+  // 模型流式吐字时按三行标记切开，逐段下发给浮窗（R-UX-002）；
+  // done 仍是唯一权威结果，流式期间的文字允许被它覆盖。
+  const splitter = createSenseSplitter()
+  const onDelta = (delta: string): void => {
+    const split = splitter.feed(delta)
+    if (split.senseDelta !== '') emit({ type: 'sense', delta: split.senseDelta })
+    if (split.generalDelta !== '') emit({ type: 'general', delta: split.generalDelta })
+  }
+
   let answer: string
   try {
-    answer = await modelAnswer(deps, input, system, prompt)
+    answer = await modelAnswer(deps, input, system, prompt, onDelta)
   } catch (error) {
     if (!(error instanceof ModelFailure) && !(error instanceof Error)) throw error
-    if (!signal.aborted) emit({ type: 'error', message: '解释失败' })
+    if (!signal.aborted) {
+      const message = modelErrorMessage(error)
+      if (message !== undefined) emit({ type: 'error', message })
+    }
     return
   }
   if (signal.aborted) return
@@ -486,7 +518,7 @@ export async function runExplain(input: ExplainInput, deps: ExplainDeps): Promis
     degraded,
     ...(degradedReason === undefined ? {} : { degradedReason }),
   }
-  // 先气流式输出两层文字，再给完整结果；界面按 delta 追加，按 done 收尾。
+  // 流式期间已逐段下发过文字；这里再发权威全文（旧客户端与覆盖语义都依赖它），done 收尾。
   emit({ type: 'sense', delta: result.projectSense })
   emit({ type: 'general', delta: result.generalSense })
   emit({ type: 'done', result })
@@ -554,7 +586,7 @@ export function createExplainHandler(services: () => ExplainServices) {
     try {
       await current.explain({ request, signal: controller.signal, emit })
     } catch {
-      emit({ type: 'error', message: '解释失败' })
+      emit({ type: 'error', message: '解释通道出错：请求未完成；可点「重试」再试一次，仍失败请重启 DSH。' })
     } finally {
       if (!res.writableEnded) res.end()
     }

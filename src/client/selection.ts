@@ -1,5 +1,5 @@
 /**
- * 选区的读取与过滤。规格 R-QUERY-001、R-QUERY-002。
+ * 选区的读取与过滤。规格 R-QUERY-001、R-QUERY-002；PD-02 快照保留原生 Range（R-UX-005）。
  *
  * 只接受落在**同一个对话节点**里的选区：每个节点的容器带 `data-chat-flow-key`，
  * 全选跨多段时两端点落在不同节点里，不出入口。选区不在输入框、可编辑区域或本插件界面内。
@@ -40,6 +40,11 @@ export interface SelectionSnapshot {
   messageText: string
   /** 选区所在的对话节点。只在本插件内部使用，不进请求体。 */
   node: Element
+  /**
+   * 原生选区对象。浮窗打开期间靠它重算选区位置（PD-02 R-UX-005：滚动/缩放时跟随）。
+   * 只在本插件内部使用，不进请求体。
+   */
+  range: Range
 }
 
 export type SelectionRejectReason =
@@ -109,6 +114,7 @@ export function readSelection(doc: Document = document): SelectionRead {
       turn: toTurn(startNode.getAttribute('data-chat-turn')),
       messageText: ((startNode as HTMLElement).innerText ?? '').trim().slice(0, MAX_MESSAGE_TEXT_LENGTH),
       node: startNode,
+      range,
     },
   }
 }

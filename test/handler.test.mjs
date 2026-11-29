@@ -364,14 +364,79 @@ test('DST-012 模型失败：只返回失败事件，不写主会话；模型挂
   const before = failing.session.deriveMessages().length
   await runOnce(failing.deps, failing.events, request('resolveWorkspaceScope'))
   assert.equal(failing.events.some(event => event.type === 'done'), false)
-  assert.deepEqual(failing.events.at(-1), { type: 'error', message: '解释失败' })
+  // PD-02 R-UX-003：失败文案说清哪一步、为什么、怎么继续。
+  assert.deepEqual(failing.events.at(-1), {
+    type: 'error',
+    message: '模型调用失败：请确认当前 profile 已配置默认模型；可点「重试」再试一次。',
+  })
   assert.equal(failing.session.deriveMessages().length, before)
   assert.equal(failing.llm.calls.length, 0)
 
   const stalled = wired(root, ['看一下 resolveWorkspaceScope'], '依据：1', { switches: { modelStall: true } })
   const { elapsed } = await runOnce(stalled.deps, stalled.events, request('resolveWorkspaceScope'))
   assert.ok(elapsed >= 30000 && elapsed <= 31000, `实际 ${elapsed} 毫秒`)
-  assert.deepEqual(stalled.events.at(-1), { type: 'error', message: '解释失败' })
+  assert.deepEqual(stalled.events.at(-1), {
+    type: 'error',
+    message: '模型 30 秒内没有返回首字：通常是模型服务不可用或网络中断；可点「重试」再试一次。',
+  })
+})
+
+// ===== PD-02 体验改造（docs/features/PD-02-ux-polish）=====
+
+test('DST-102 模型逐段吐字时：流式出现多条 delta，拼接值与 done 的权威值一致', async () => {
+  const root = copyWorkspace('W1')
+  const answer = '项目义：解析出工作区\n通用义：一个函数\n依据：1'
+  const wiredRun = wired(root, ['看一下 resolveWorkspaceScope'], answer, {
+    llmOptions: { chunks: ['项目义：解', '析出工作区\n通用义：一个', '函数\n依据：1'] },
+  })
+  await runOnce(wiredRun.deps, wiredRun.events, request('resolveWorkspaceScope'))
+  const senseDeltas = wiredRun.events.filter(event => event.type === 'sense').map(event => event.delta)
+  const generalDeltas = wiredRun.events.filter(event => event.type === 'general').map(event => event.delta)
+  // 流式期间逐段下发（至少 2 条），末尾各有一条权威全文（旧客户端与覆盖语义依赖它）。
+  assert.ok(senseDeltas.length >= 3, `sense 事件应有流式多条加权威一条：${JSON.stringify(senseDeltas)}`)
+  assert.ok(generalDeltas.length >= 2, `general 事件应有流式多条加权威一条：${JSON.stringify(generalDeltas)}`)
+  const result = resultOf(wiredRun.events)
+  assert.equal(senseDeltas.slice(0, -1).join(''), result.projectSense)
+  assert.equal(generalDeltas.slice(0, -1).join(''), result.generalSense)
+  assert.equal(senseDeltas.at(-1), result.projectSense)
+  assert.equal(generalDeltas.at(-1), result.generalSense)
+})
+
+test('DST-102 整段一次吐出（现有假模型路径）：流式一条加权威一条，两层值一致', async () => {
+  const root = copyWorkspace('W1')
+  const answer = '项目义：解析出工作区根目录\n通用义：解析沙箱作用域的函数\n依据：1'
+  const wiredRun = wired(root, ['看一下 resolveWorkspaceScope'], answer)
+  await runOnce(wiredRun.deps, wiredRun.events, request('resolveWorkspaceScope'))
+  const senseDeltas = wiredRun.events.filter(event => event.type === 'sense').map(event => event.delta)
+  const generalDeltas = wiredRun.events.filter(event => event.type === 'general').map(event => event.delta)
+  const result = resultOf(wiredRun.events)
+  // 整段吐出时切分器正好各放行一条完整层文字，随后是权威全文，两条相同。
+  assert.deepEqual(senseDeltas, [result.projectSense, result.projectSense])
+  assert.deepEqual(generalDeltas, [result.generalSense, result.generalSense])
+})
+
+test('DST-103 meta 事件带上来源类型，加载中即可显示（R-UX-004）', async () => {
+  const root = copyWorkspace('W1')
+  const answer = '项目义：解析\n通用义：函数\n依据：1'
+  const identifier = wired(root, ['看一下 resolveWorkspaceScope'], answer)
+  await runOnce(identifier.deps, identifier.events, request('resolveWorkspaceScope'))
+  assert.equal(identifier.events.find(event => event.type === 'meta').kind, '代码标识符')
+
+  const glossaryHit = wired(root, ['先过一个 lease 再写入'], answer)
+  await runOnce(glossaryHit.deps, glossaryHit.events, request('lease'))
+  assert.equal(glossaryHit.events.find(event => event.type === 'meta').kind, '文档术语')
+})
+
+test('DST-104 无标记的模型输出：切分器不下发流式文字，只有权威的一条，done 兜底', async () => {
+  const root = copyWorkspace('W1')
+  const wiredRun = wired(root, ['看一下 resolveWorkspaceScope'], '就是一个函数，用来解析工作目录。')
+  await runOnce(wiredRun.deps, wiredRun.events, request('resolveWorkspaceScope'))
+  const result = resultOf(wiredRun.events)
+  // 切分器对无标记输出全程不下发；事件里只剩权威的一条（R4 兜底：整段当项目义）。
+  assert.deepEqual(wiredRun.events.filter(event => event.type === 'sense').map(event => event.delta), [result.projectSense])
+  assert.deepEqual(wiredRun.events.filter(event => event.type === 'general').map(event => event.delta), [result.generalSense])
+  assert.equal(result.projectSense, '就是一个函数，用来解析工作目录。')
+  assert.equal(result.generalSense, '')
 })
 
 test('DST-013 模型挂起时请求端断开：模型的中止信号在 1 秒内触发，处理函数在 1 秒内结束', async () => {

@@ -59,6 +59,11 @@ export interface CompleteExplainOptions {
   readStub?: (path: string) => Promise<string>
   timeoutMs?: number
   maxTokens?: number
+  /**
+   * 逐段回调模型的文字增量（PD-02 R-UX-002）。只在真实流式路径回调；
+   * modelFail / modelStub 路径不回调，保持「一次解释恰好各一条 sense/general」的旧语义。
+   */
+  onDelta?: (delta: string) => void
 }
 
 function isUnsupportedReasoningEffort(error: unknown): boolean {
@@ -120,7 +125,11 @@ export async function completeExplain(options: CompleteExplainOptions): Promise<
       let text = ''
       let failure: ModelFailure | undefined
       for await (const chunk of chunks) {
-        if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+          // 先回调再累积：流式期间界面就能看到文字（R-UX-002）。
+          options.onDelta?.(chunk.text)
+          text += chunk.text
+        }
         if (chunk.type === 'finish') {
           const kind = chunk.reason?.kind
           if (kind === 'error') failure = new ModelFailure('failed')

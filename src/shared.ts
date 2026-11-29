@@ -73,6 +73,8 @@ export type ExplainEvent =
       degradedReason?: DegradedReason
       /** 当前工作区；无工作区时为空。 */
       workspace: { name: string; path: string } | null
+      /** 来源类型；Host 在模型调用前已识别完，加载中即可显示（PD-02 R-UX-004）。旧 Host 不发，客户端必须容忍缺省。 */
+      kind?: SourceKind
       /** 本次解释生效的界面配置，Host 在每次解释时带上，配置改动无需重启即可生效。 */
       config?: { closeOnOutsideClick: boolean }
       /** 只在测试开关 ECHO_CONTEXT 打开时出现。 */

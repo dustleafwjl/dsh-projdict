@@ -5,10 +5,15 @@
  * 点击入口后向 Host 发起一次解释请求，浮窗进入加载态并展示事件流；ESC、关闭按钮、
  * 点击浮窗外（可配置）都会关闭浮窗并中止在途请求。
  * 点击别处、页面滚动、窗口尺寸变化、选区消失时入口立即消失。
+ * 浮窗打开期间，对话区滚动或窗口缩放时按选区当前位置重新定位（R-UX-005）；
+ * 选区失效（Range 不再连着文档、矩形为零）时关闭浮窗并中止在途请求。
  * 入口与浮窗都是浮层，挂在宿主的 `shell.overlay` 插槽上。
  *
  * 入口不用 DSH 官方的选区入口（text-interaction）：核实发现它一次手势只出一个入口、
  * 滚动时不消失、位置不可控，满足不了规格 R-QUERY-002 与 R-QUERY-019（见 plan 的 K1）。
+ * PD-02 体验改造（docs/features/PD-02-ux-polish/spec.md）：错误文案接入 error 事件的
+ * message（R-UX-003）；meta 事件提前带来的来源类型（R-UX-004）；hover/焦点环等样式由
+ * styles.ts 注入（R-UX-007）。
  */
 
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
@@ -21,6 +26,7 @@ import { readSelection, type SelectionSnapshot } from './selection.ts'
 import { requestExplanation } from './api.ts'
 import { avoidOthers, placeEntry, type Rect, type Size, type Viewport } from './placement.ts'
 import { FloatWindow, type PanelView } from './FloatWindow.tsx'
+import { injectProjdictStyles } from './styles.ts'
 import type { ExplainEvent, ExplainRequest } from '../shared.ts'
 
 /** `slots`：浮层插槽的注册服务。 */
@@ -35,6 +41,8 @@ interface ActivePanel {
   view: PanelView
   controller: AbortController
   request: ExplainRequest
+  /** 解释发起时的原生选区；滚动/缩放时按它重算位置（R-UX-005）。 */
+  range: Range | null
 }
 let panel: ActivePanel | null = null
 /** 「点击浮窗外关闭」配置，默认开启。 */
@@ -78,6 +86,40 @@ function closePanel(): void {
   notify()
 }
 
+/** 浮窗重定位的 rAF 句柄；同一帧多次触发只重算一次。 */
+let repositionHandle: number | null = null
+
+/** 浮窗打开期间，对话区滚动/窗口缩放后按选区当前位置重新定位（R-UX-005）。 */
+function scheduleReposition(): void {
+  if (repositionHandle !== null) return
+  repositionHandle = window.requestAnimationFrame(() => {
+    repositionHandle = null
+    repositionPanel()
+  })
+}
+
+function repositionPanel(): void {
+  const active = panel
+  if (active === null || active.range === null) return
+  const range = active.range
+  // 选区已不连着文档（消息被替换/删除），或拿不到矩形：浮窗指向已失效，关闭并中止在途请求。
+  if (!range.startContainer.isConnected) {
+    closePanel()
+    return
+  }
+  const rect = range.getBoundingClientRect()
+  if (rect.width === 0 && rect.height === 0) {
+    closePanel()
+    return
+  }
+  const next = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }
+  const current = active.view.selection
+  // 位置没变就不动面板，避免依据区内滚引发的重定位自扰。
+  if (current.left === next.left && current.top === next.top
+    && current.right === next.right && current.bottom === next.bottom) return
+  updatePanel(active.controller, { selection: next })
+}
+
 function bodyOf(current: SelectionSnapshot): ExplainRequest {
   return {
     sessionId: current.sessionId,
@@ -95,7 +137,11 @@ function onExplainEvent(event: ExplainEvent, controller: AbortController): void 
       if (typeof event.config?.closeOnOutsideClick === 'boolean') {
         closeOnOutsideClick = event.config.closeOnOutsideClick
       }
-      updatePanel(controller, { degradedReason: event.degradedReason })
+      // 来源类型在模型调用前就已识别完，加载中即可显示（R-UX-004）；旧 Host 不发，容忍缺省。
+      updatePanel(controller, {
+        degradedReason: event.degradedReason,
+        ...(event.kind === undefined ? {} : { kind: event.kind }),
+      })
       return
     case 'sense':
       updatePanel(controller, { sense: panel.view.sense + event.delta })
@@ -114,19 +160,21 @@ function onExplainEvent(event: ExplainEvent, controller: AbortController): void 
       })
       return
     case 'error':
-      updatePanel(controller, { phase: 'failed' })
+      // 失败文案按「哪一步、为什么、怎么继续」来自 Host（R-UX-003）；旧 Host 只有空 message。
+      updatePanel(controller, { phase: 'failed', errorText: event.message })
       return
     default:
       return
   }
 }
 
-function startExplanation(request: ExplainRequest, selection: Rect): void {
+function startExplanation(request: ExplainRequest, selection: Rect, range: Range | null): void {
   closePanel()
   const controller = new AbortController()
   panel = {
     controller,
     request,
+    range,
     view: {
       text: request.text,
       selection,
@@ -137,6 +185,7 @@ function startExplanation(request: ExplainRequest, selection: Rect): void {
       general: '',
       result: null,
       expanded: false,
+      errorText: undefined,
     },
   }
   notify()
@@ -153,7 +202,7 @@ function startExplanation(request: ExplainRequest, selection: Rect): void {
 /** 点击入口：入口已经消失，这里发起恰好一次解释；有加载中的浮窗时不重复发起。 */
 function activate(current: SelectionSnapshot): void {
   if (panel !== null && panel.view.phase === 'loading') return
-  startExplanation(bodyOf(current), current.rect)
+  startExplanation(bodyOf(current), current.rect, current.range)
 }
 
 function insideOwnUi(target: EventTarget | null): boolean {
@@ -281,7 +330,8 @@ function WindowHost(): React.ReactElement | null {
       onClose={closePanel}
       onRetry={() => {
         const current = active
-        startExplanation(current.request, current.view.selection)
+        // 重试用当前的选区矩形（滚动后跟着选区走），并沿用同一份 Range。
+        startExplanation(current.request, current.view.selection, current.range)
       }}
       onToggleExpand={() => {
         if (panel !== null) updatePanel(panel.controller, { expanded: !panel.view.expanded })
@@ -298,6 +348,8 @@ export interface ClientConfig {
 export function apply(ctx: ClientContext, config?: ClientConfig): void {
   if (typeof config?.closeOnOutsideClick === 'boolean') closeOnOutsideClick = config.closeOnOutsideClick
   ctx.effect(() => {
+    // hover / 焦点环 / 入场动画 / 骨架动效集中在样式表里（R-UX-007）；幂等，重复 apply 不重复插入。
+    injectProjdictStyles()
     const clearEntry = (): void => setSnapshot(null)
     const refresh = (): void => {
       const read = readSelection(document)
@@ -321,20 +373,34 @@ export function apply(ctx: ClientContext, config?: ClientConfig): void {
       clearEntry()
       closePanel()
     }
+    // 滚动时入口照旧消失；浮窗还开着则跟随选区（R-UX-005）。
+    // 来源在本插件自己界面里（依据区内滚）时不重定位，避免自扰。
+    const onScroll = (event: Event): void => {
+      clearEntry()
+      if (!insideOwnUi(event.target)) scheduleReposition()
+    }
+    const onResize = (): void => {
+      clearEntry()
+      scheduleReposition()
+    }
     const host = window
     document.addEventListener('mouseup', onMouseUp, true)
     document.addEventListener('pointerdown', onPointerDown, true)
-    document.addEventListener('scroll', clearEntry, true)
+    document.addEventListener('scroll', onScroll, true)
     document.addEventListener('selectionchange', onSelectionChange)
     document.addEventListener('keydown', onKeyDown, true)
-    host.addEventListener('resize', clearEntry)
+    host.addEventListener('resize', onResize)
     return () => {
       document.removeEventListener('mouseup', onMouseUp, true)
       document.removeEventListener('pointerdown', onPointerDown, true)
-      document.removeEventListener('scroll', clearEntry, true)
+      document.removeEventListener('scroll', onScroll, true)
       document.removeEventListener('selectionchange', onSelectionChange)
       document.removeEventListener('keydown', onKeyDown, true)
-      host.removeEventListener('resize', clearEntry)
+      host.removeEventListener('resize', onResize)
+      if (repositionHandle !== null) {
+        window.cancelAnimationFrame(repositionHandle)
+        repositionHandle = null
+      }
       clearEntry()
       closePanel()
     }

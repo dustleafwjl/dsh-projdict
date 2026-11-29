@@ -128,7 +128,10 @@ export function messagesFromTurns(turnTexts, cwd) {
   return { header: { cwd }, deriveMessages: () => messages }
 }
 
-/** 假模型：返回固定三行答案；`hang` 时一直不返回，直到中止信号触发。 */
+/**
+ * 假模型：返回固定三行答案；`hang` 时一直不返回，直到中止信号触发。
+ * `chunks` 传字符串数组时逐段吐出（模拟真实流式），不传时整段一次吐出。
+ */
 export function createStubLlm(answer, options = {}) {
   const calls = []
   return {
@@ -144,7 +147,10 @@ export function createStubLlm(answer, options = {}) {
           return
         }
         yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: answer }
+        const deltas = options.chunks ?? [answer]
+        for (const text of deltas) {
+          yield { type: 'text-delta', index: 0, text }
+        }
         yield { type: 'block-end', index: 0, block: { type: 'text', text: answer } }
         yield { type: 'finish', reason: { kind: 'stop' } }
       })()
