@@ -23,11 +23,12 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { readSelection, type SelectionSnapshot } from './selection.ts'
-import { requestExplanation } from './api.ts'
+import { requestExplanation, requestFollowup } from './api.ts'
 import { avoidOthers, placeEntry, type Rect, type Size, type Viewport } from './placement.ts'
-import { FloatWindow, type PanelView } from './FloatWindow.tsx'
+import { FloatWindow, type FollowupTurnView, type PanelView } from './FloatWindow.tsx'
 import { injectProjdictStyles } from './styles.ts'
-import type { ExplainEvent, ExplainRequest } from '../shared.ts'
+import { buildSessionText, hasSessionService, saveToNewSession } from './session-save.ts'
+import type { ExplainEvent, ExplainRequest, FollowupEvent, FollowupRequest, FollowupTurn } from '../shared.ts'
 
 /** `slots`：浮层插槽的注册服务。 */
 export const inject = ['slots']
@@ -38,6 +39,8 @@ const OWN_UI_SELECTOR = '[data-dsh-projdict]'
 let snapshot: SelectionSnapshot | null = null
 /** 当前浮窗。同一时刻只允许一个进行中的解释。 */
 interface ActivePanel {
+  /** 每次新解释递增；作为 FloatWindow 的 key，清掉草稿与保存确认态。 */
+  panelId: number
   view: PanelView
   controller: AbortController
   request: ExplainRequest
@@ -45,8 +48,13 @@ interface ActivePanel {
   range: Range | null
 }
 let panel: ActivePanel | null = null
+let panelSeq = 0
 /** 「点击浮窗外关闭」配置，默认开启。 */
 let closeOnOutsideClick = true
+/** 当前 Client 上下文，保存动作要从中取可选的会话/工作区服务。 */
+let clientContext: ClientContext | null = null
+/** 与 Host 侧一致：最多两轮追问。 */
+const MAX_FOLLOWUPS = 2
 
 const subscribers = new Set<() => void>()
 
@@ -86,6 +94,107 @@ function closePanel(): void {
   notify()
 }
 
+/** 按索引改一轮追问；控制器不匹配说明浮窗已换成另一次解释，直接丢弃。 */
+function updateTurn(
+  controller: AbortController,
+  index: number,
+  patch: (turn: FollowupTurnView) => FollowupTurnView,
+): void {
+  if (panel === null || panel.controller !== controller) return
+  const current = panel.view.turns[index]
+  if (current === undefined) return
+  const turns = panel.view.turns.map((turn, turnIndex) => turnIndex === index ? patch(turn) : turn)
+  panel = { ...panel, view: { ...panel.view, turns } }
+  notify()
+}
+
+function onFollowupEvent(event: FollowupEvent, controller: AbortController, index: number): void {
+  switch (event.type) {
+    case 'answer':
+      updateTurn(controller, index, turn => ({ ...turn, answer: turn.answer + event.delta }))
+      return
+    case 'answer-done':
+      updateTurn(controller, index, turn => ({ ...turn, answer: event.answer, phase: 'ready' }))
+      return
+    case 'error':
+      updateTurn(controller, index, turn => ({ ...turn, phase: 'failed', errorText: event.message }))
+      return
+    default:
+      return
+  }
+}
+
+/** 已完成的追问历史；失败/在途轮次不进历史，避免打断 user/assistant 交替。 */
+function completedHistory(turns: readonly FollowupTurnView[], before: number): FollowupTurn[] {
+  return turns
+    .slice(0, before)
+    .filter(turn => turn.phase === 'ready' && turn.answer.trim() !== '')
+    .map(turn => ({ question: turn.question, answer: turn.answer }))
+}
+
+/** 发起一轮追问；调用方负责先检查数量与在途状态。 */
+function requestFollowupTurn(index: number, question: string): void {
+  const active = panel
+  if (active === null || active.view.phase !== 'ready' || active.view.result === null) return
+  const body: FollowupRequest = {
+    sessionId: active.request.sessionId,
+    text: active.request.text,
+    insideCodeBlock: active.request.insideCodeBlock,
+    messageText: active.request.messageText,
+    kind: active.view.result.kind,
+    projectSense: active.view.sense,
+    generalSense: active.view.general,
+    evidence: active.view.result.evidence,
+    question,
+    history: completedHistory(active.view.turns, index),
+  }
+  void requestFollowup(
+    body,
+    event => onFollowupEvent(event, active.controller, index),
+    active.controller.signal,
+  ).catch((error: unknown) => {
+    if (active.controller.signal.aborted) return
+    updateTurn(active.controller, index, turn => ({
+      ...turn,
+      phase: 'failed',
+      errorText: error instanceof Error && error.message !== ''
+        ? `${error.message}；可点「重试」再试一次。`
+        : '追问请求失败：请检查连接后重试。',
+    }))
+  })
+}
+
+/** 提交一轮追问：最多两轮，同一时刻只允许一轮在途。 */
+function sendFollowup(question: string): void {
+  const active = panel
+  if (active === null || active.view.phase !== 'ready') return
+  if (active.view.turns.length >= MAX_FOLLOWUPS) return
+  if (active.view.turns.some(turn => turn.phase === 'loading')) return
+  const trimmed = question.trim()
+  if (trimmed === '') return
+  const index = active.view.turns.length
+  updatePanel(active.controller, {
+    turns: [...active.view.turns, { question: trimmed, answer: '', phase: 'loading' }],
+  })
+  requestFollowupTurn(index, trimmed)
+}
+
+/** 重试失败轮：保留问题，清空旧回答与错误。 */
+function retryFollowup(index: number): void {
+  const active = panel
+  if (active === null) return
+  if (active.view.turns.some(current => current.phase === 'loading')) return
+  const turn = active.view.turns[index]
+  if (turn === undefined || turn.phase !== 'failed') return
+  updateTurn(active.controller, index, current => ({
+    ...current,
+    answer: '',
+    phase: 'loading',
+    errorText: undefined,
+  }))
+  requestFollowupTurn(index, turn.question)
+}
+
 /** 浮窗重定位的 rAF 句柄；同一帧多次触发只重算一次。 */
 let repositionHandle: number | null = null
 
@@ -118,6 +227,30 @@ function repositionPanel(): void {
   if (current.left === next.left && current.top === next.top
     && current.right === next.right && current.bottom === next.bottom) return
   updatePanel(active.controller, { selection: next })
+}
+
+/** 「保存为新会话」：只整理当前浮窗里可见的信息，调用宿主会话服务。 */
+async function saveCurrentPanel(): Promise<{ sessionId: string; title: string }> {
+  const active = panel
+  if (active === null) throw new Error('浮窗已关闭：没有可保存的内容。')
+  const sessions = clientContext?.get('sessions')
+  if (!hasSessionService(sessions)) {
+    throw new Error('当前环境没有会话服务：无法保存为新会话；可先复制内容，再手动新开会话。')
+  }
+  const text = buildSessionText({
+    text: active.request.text,
+    projectSense: active.view.sense,
+    generalSense: active.view.general,
+    evidence: active.view.result?.evidence ?? [],
+    turns: active.view.turns,
+  })
+  return saveToNewSession({
+    sessions,
+    workspaces: clientContext?.get('workspaces'),
+    sessionId: active.request.sessionId,
+    text,
+    selection: active.request.text,
+  })
 }
 
 function bodyOf(current: SelectionSnapshot): ExplainRequest {
@@ -172,6 +305,7 @@ function startExplanation(request: ExplainRequest, selection: Rect, range: Range
   closePanel()
   const controller = new AbortController()
   panel = {
+    panelId: ++panelSeq,
     controller,
     request,
     range,
@@ -186,6 +320,8 @@ function startExplanation(request: ExplainRequest, selection: Rect, range: Range
       result: null,
       expanded: false,
       errorText: undefined,
+      turns: [],
+      canSave: hasSessionService(clientContext?.get('sessions')),
     },
   }
   notify()
@@ -276,7 +412,9 @@ function entryStyle(rect: Rect | null): CSSProperties {
     borderRadius: '999px',
     background: 'var(--dsw-alias-bg-layer-2)',
     color: 'var(--dsw-alias-label-primary)',
-    font: '13px/20px var(--dsw-font-family)',
+    font: '500 13px/20px var(--dsw-font-family)',
+    // 入口是浮层里唯一的主动作（PD-03 R-QUERY-023）：靠阴影与字重表达可点击，不牺牲文字对比度。
+    boxShadow: 'var(--dsw-elevation-panel, 0 0 0 1px rgb(0 0 0 / 10%), 0 4px 12px rgb(0 0 0 / 12%))',
     whiteSpace: 'nowrap',
     cursor: 'pointer',
   }
@@ -307,6 +445,7 @@ function EntryBubble(): React.ReactElement | null {
       type="button"
       data-dsh-projdict="entry"
       style={entryStyle(placed)}
+      title="查看选中的词在当前项目中的含义"
       // 按下时不让浏览器处理默认行为，否则选区会被点掉。
       onPointerDown={(event) => { event.preventDefault() }}
       onClick={() => {
@@ -326,6 +465,8 @@ function WindowHost(): React.ReactElement | null {
   if (active === null) return null
   return (
     <FloatWindow
+      // 新选区/重新解释时重挂载，清掉输入草稿与保存确认态。
+      key={active.panelId}
       panel={active.view}
       onClose={closePanel}
       onRetry={() => {
@@ -336,6 +477,9 @@ function WindowHost(): React.ReactElement | null {
       onToggleExpand={() => {
         if (panel !== null) updatePanel(panel.controller, { expanded: !panel.view.expanded })
       }}
+      onFollowup={sendFollowup}
+      onRetryFollowup={retryFollowup}
+      onSave={saveCurrentPanel}
     />
   )
 }
@@ -346,6 +490,7 @@ export interface ClientConfig {
 }
 
 export function apply(ctx: ClientContext, config?: ClientConfig): void {
+  clientContext = ctx
   if (typeof config?.closeOnOutsideClick === 'boolean') closeOnOutsideClick = config.closeOnOutsideClick
   ctx.effect(() => {
     // hover / 焦点环 / 入场动画 / 骨架动效集中在样式表里（R-UX-007）；幂等，重复 apply 不重复插入。
@@ -403,6 +548,7 @@ export function apply(ctx: ClientContext, config?: ClientConfig): void {
       }
       clearEntry()
       closePanel()
+      if (clientContext === ctx) clientContext = null
     }
   })
 

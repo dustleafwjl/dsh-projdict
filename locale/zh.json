@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "项目词典",
+    "description": "划词查看词语在当前项目中的含义，先给项目义，再给通用义与可核对依据。",
+    "detail": "docs/DETAIL.md"
+  }
+}

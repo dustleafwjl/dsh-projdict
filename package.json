@@ -4,15 +4,21 @@
   "description": "Project dictionary for DeepSeek Harness: select a term in a conversation and get its meaning in the current project first, with a general sense and evidence you can trace. / 项目词典：划词后首屏给出该词在当前项目里的意思，附通用义与可追溯的依据。",
   "type": "module",
   "main": "lib/index.js",
+  "icon": "./icon.svg",
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
   },
   "files": [
     "lib",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.client.json && tsdown",

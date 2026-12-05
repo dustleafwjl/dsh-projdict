@@ -385,11 +385,26 @@ async function modelAnswer(
   })
 }
 
-/** 一次解释的编排：来源识别 → 项目上下文 → 模型 → 三行解析 → 依据核对 → SSE 事件。 */
-export async function runExplain(input: ExplainInput, deps: ExplainDeps): Promise<void> {
-  const { request, signal, emit } = input
-  if (signal.aborted) return
+/** 首答与追问共用的项目上下文。 */
+export interface PreparedContext {
+  workspace: Workspace | null
+  reader: WorkspaceReader | null
+  degradedReason: DegradedReason | undefined
+  entries: ContextEntry[]
+  estimatedTokens: number
+  recentTurns: string[]
+  kind: SourceKind
+}
 
+/**
+ * 解析工作区、读术语表与项目元文件、做检索并组装上下文（PD-03：追问复用）。
+ * 不发送任何事件；首答与追问各自决定怎么用这份上下文。
+ */
+export async function prepareContext(
+  input: { request: ExplainRequest; signal: AbortSignal },
+  deps: ExplainDeps,
+): Promise<PreparedContext> {
+  const { request, signal } = input
   let workspace: Workspace | null = null
   if (!deps.switches.noWorkspace) {
     const resolution = resolveWorkspace(deps.sessions, deps.workingDirectory, request.sessionId)
@@ -457,6 +472,18 @@ export async function runExplain(input: ExplainInput, deps: ExplainDeps): Promis
     entries = assembled.entries
     estimatedTokens = assembled.estimatedTokens
   }
+
+  return { workspace, reader, degradedReason, entries, estimatedTokens, recentTurns, kind }
+}
+
+/** 一次解释的编排：来源识别 → 项目上下文 → 模型 → 三行解析 → 依据核对 → SSE 事件。 */
+export async function runExplain(input: ExplainInput, deps: ExplainDeps): Promise<void> {
+  const { request, signal, emit } = input
+  if (signal.aborted) return
+
+  const context = await prepareContext(input, deps)
+  const { workspace, reader, entries, estimatedTokens, recentTurns, kind } = context
+  let { degradedReason } = context
 
   emitMeta(emit, workspace, degradedReason, kind, entries, estimatedTokens, deps.switches.echoContext, deps.config)
 
@@ -536,8 +563,8 @@ export function sendJson(res: ServerResponse, status: number, body: unknown): vo
   res.end(JSON.stringify(body))
 }
 
-/** 开始 SSE 响应，返回发事件的函数。 */
-export function beginSse(res: ServerResponse): (event: ExplainEvent) => void {
+/** 开始 SSE 响应，返回发事件的函数；事件类型由调用方决定（首答/追问共用）。 */
+export function beginSse<T extends { type: string }>(res: ServerResponse): (event: T) => void {
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-store',
@@ -582,7 +609,7 @@ export function createExplainHandler(services: () => ExplainServices) {
     res.on('close', () => {
       if (!res.writableEnded) controller.abort()
     })
-    const emit = beginSse(res)
+    const emit = beginSse<ExplainEvent>(res)
     try {
       await current.explain({ request, signal: controller.signal, emit })
     } catch {

@@ -6,14 +6,16 @@
  * 30 秒首行超时用中止信号实现（接口没有超时字段）。
  */
 
-import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm/types'
+import type { GenerateOptions, LlmRequestPurpose, StreamChunk } from '@deepseek-ai/dsh-llm/types'
 
 /** 本插件专用的模型请求用途，设备无关的传输元数据。 */
 export const EXPLAIN_PURPOSE = 'dsh-projdict.explain'
+export const FOLLOWUP_PURPOSE = 'dsh-projdict.followup'
 
 declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap {
     'dsh-projdict.explain': true
+    'dsh-projdict.followup': true
   }
 }
 
@@ -59,6 +61,8 @@ export interface CompleteExplainOptions {
   readStub?: (path: string) => Promise<string>
   timeoutMs?: number
   maxTokens?: number
+  /** 请求用途；首答与追问使用不同标识，默认 EXPLAIN_PURPOSE。 */
+  purpose?: LlmRequestPurpose
   /**
    * 逐段回调模型的文字增量（PD-02 R-UX-002）。只在真实流式路径回调；
    * modelFail / modelStub 路径不回调，保持「一次解释恰好各一条 sense/general」的旧语义。
@@ -120,7 +124,7 @@ export async function completeExplain(options: CompleteExplainOptions): Promise<
         messages: [{ role: 'user', content: [{ type: 'text', text: options.prompt }] }],
         ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
         signal: controller.signal,
-        purpose: EXPLAIN_PURPOSE,
+        purpose: options.purpose ?? EXPLAIN_PURPOSE,
       })
       let text = ''
       let failure: ModelFailure | undefined

@@ -17,6 +17,7 @@ import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { Config, resolveConfig, readTestSwitches, type ProjdictConfig } from './config.ts'
 import { createExplainHandler, runExplain, ROUTE_PATH } from './explain.ts'
+import { createFollowupHandler, runFollowup, FOLLOWUP_PATH } from './followup.ts'
 
 export const name = 'dsh-projdict'
 
@@ -27,26 +28,39 @@ export { Config }
 export function apply(ctx: Context, config: ProjdictConfig): void {
   // 越界的配置值在这里夹到范围内，之后只用夹取后的值。配置变更会重跑 apply，所以下一句解释即生效。
   const resolved = resolveConfig(config)
+  // 首答与追问共用同一套服务；每次请求现取，避免攥着过期实例。
+  const deps = () => ({
+    sessions: ctx.sessions,
+    workingDirectory: ctx.workingDirectory,
+    fs: ctx.fs,
+    llm: ctx.llm,
+    // 默认模型服务是可选的：取不到时解释以失败态结束，而不是装配失败。
+    defaultModel: ctx.get('agentDefaultModel'),
+    config: resolved,
+    switches: readTestSwitches(),
+    readStub: async (path: string) => {
+      const target = await ctx.fs.resolve(path)
+      return ctx.fs.readText(target)
+    },
+  })
+
   // 宿主的连接围栏按请求取。inject 保证装配时它已就绪；按请求取则不会攥着一个过期的实例。
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: ROUTE_PATH,
     handler: createExplainHandler(() => ({
       gate: ctx.connection,
-      explain: input => runExplain(input, {
-        sessions: ctx.sessions,
-        workingDirectory: ctx.workingDirectory,
-        fs: ctx.fs,
-        llm: ctx.llm,
-        // 默认模型服务是可选的：取不到时解释以失败态结束，而不是装配失败。
-        defaultModel: ctx.get('agentDefaultModel'),
-        config: resolved,
-        switches: readTestSwitches(),
-        readStub: async (path) => {
-          const target = await ctx.fs.resolve(path)
-          return ctx.fs.readText(target)
-        },
-      }),
+      explain: input => runExplain(input, deps()),
+    })),
+  }))
+
+  // 追问独立路由：同一套门与上下文装配，但事件是普通文本（PD-03）。
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix',
+    path: FOLLOWUP_PATH,
+    handler: createFollowupHandler(() => ({
+      gate: ctx.connection,
+      followup: input => runFollowup(input, deps()),
     })),
   }))
 }

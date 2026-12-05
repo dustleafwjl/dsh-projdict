@@ -31,9 +31,18 @@ const CSS_TEXT = /* css */ `
 }
 
 [data-dsh-projdict="entry"]:focus-visible,
-[data-dsh-projdict="window"] button:focus-visible {
+[data-dsh-projdict="window"] button:focus-visible,
+[data-dsh-projdict="followup-input"]:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, currentColor);
   outline-offset: 1px;
+}
+
+/* 失败文案：error token 在暗色下约 4.2:1，与主文字色混合后亮色压深、暗色提亮（PD-03 R-QUERY-022）。 */
+[data-dsh-projdict="error"],
+[data-dsh-projdict="followup-error"],
+[data-dsh-projdict="save-note"][data-tone="error"] {
+  color: var(--dsw-alias-state-error-primary, #c62828);
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #c62828) 82%, var(--dsw-alias-label-primary, #1f2329));
 }
 
 /* 骨架行：约一行高（与 13px/20px 的正文行框齐平，换成文字时不跳动）、圆角、低透明度底色。 */

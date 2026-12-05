@@ -18,6 +18,15 @@ import type { ExplainResult } from '../shared.ts'
 
 /** 浮窗状态。 */
 export type PanelPhase = 'loading' | 'ready' | 'failed'
+export type FollowupPhase = 'loading' | 'ready' | 'failed'
+
+/** 浮窗内的一轮追问（PD-03 R-QUERY-026）。 */
+export interface FollowupTurnView {
+  question: string
+  answer: string
+  phase: FollowupPhase
+  errorText?: string | undefined
+}
 
 export interface PanelView {
   /** 选中内容。 */
@@ -42,6 +51,10 @@ export interface PanelView {
    * 声明为可选：调用方未填（旧事件或旧代码路径）时浮窗回退显示「解释失败」。
    */
   errorText?: string | undefined
+  /** 已完成/进行中的追问轮次，最多 MAX_FOLLOWUPS 轮。 */
+  turns: FollowupTurnView[]
+  /** 当前环境是否有会话服务；没有时不显示保存按钮（R-CREATE-004）。 */
+  canSave: boolean
 }
 
 export interface FloatWindowProps {
@@ -49,10 +62,23 @@ export interface FloatWindowProps {
   onClose: () => void
   onRetry: () => void
   onToggleExpand: () => void
+  /** 提交一轮追问；由 index.tsx 发起请求。 */
+  onFollowup: (question: string) => void
+  /** 重试失败的追问轮次。 */
+  onRetryFollowup: (index: number) => void
+  /** 二次确认后的保存动作。 */
+  onSave: () => Promise<{ sessionId: string; title: string }>
 }
 
 const WINDOW_WIDTH = 360
 const MAX_WINDOW_HEIGHT = 320
+/** 首答完成后给输入框留出空间；有追问时再高一点。 */
+const READY_WINDOW_HEIGHT = 420
+const CHAT_WINDOW_HEIGHT = 480
+/** 追问最多两轮；与 Host 侧上限一致。 */
+const MAX_FOLLOWUPS = 2
+/** 单个追问的字数上限。 */
+const MAX_QUESTION_LENGTH = 500
 /** 复制反馈的展示时长（R-UX-006：约 1.5 秒还原）。 */
 const COPY_FEEDBACK_MS = 1500
 
@@ -71,8 +97,8 @@ const surface: CSSProperties = {
   gap: 6,
   padding: '10px 12px',
   border: '1px solid var(--dsw-alias-border-l1)',
-  // 主题 token 化（R-UX-009）：圆角与阴影用宿主 token，带回退字面量，暗色主题自动适配。
-  borderRadius: 'var(--dsw-radius-panel, 10px)',
+  // 主题 token 化（R-UX-009 / PD-03 R-QUERY-021）：浮窗是嵌套卡片，用中等圆角而不是整页面板圆角。
+  borderRadius: 'var(--dsw-radius-md, 12px)',
   background: 'var(--dsw-alias-bg-layer-2)',
   color: 'var(--dsw-alias-label-primary)',
   font: '13px/20px var(--dsw-font-family)',
@@ -108,6 +134,33 @@ const tag: CSSProperties = {
 }
 
 /**
+ * 降级标签（PD-03 R-QUERY-022）：警示底色 + 警告图标 + 主文字色。
+ * 不直接把宿主 warn 色当文字色：`#dd8629` 对 `#fef5e7` 只有约 2.6:1。
+ */
+const degradedTag: CSSProperties = {
+  ...tag,
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 4,
+  background: 'var(--dsw-alias-state-warn-tertiary, #fef5e7)',
+  color: 'var(--dsw-alias-label-primary)',
+}
+
+const warningIcon: CSSProperties = {
+  flex: 'none',
+  color: 'var(--dsw-alias-state-warn-primary, #f59e0b)',
+}
+
+function WarningIcon(): React.ReactElement {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true" style={warningIcon}>
+      <path d="M6 1.8 11 10.2H1L6 1.8Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+      <path d="M6 4.6v2.4M6 8.7v.1" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+/**
  * 首屏结果区的容器：aria-live 挂在这层（R-UX-009）。正常时首屏文字固定不动（R-UX-008）；
  * 两层文字都逼近 120 字上限、总高超浮窗上限时允许收缩并内部滚动，保证页脚按钮可达。
  */
@@ -132,11 +185,15 @@ const labeledLine: CSSProperties = {
   minWidth: 0,
 }
 
-/** 首屏小标签：caption 色 12px（R-UX-008 信息层级）。 */
+/**
+ * 首屏小标签：12px、500 字重、次级文字色（PD-03 R-QUERY-020）。
+ * caption 色在亮色主题下对白底只有约 2.1:1；次级色亮/暗分别约 5.8:1 / 9.3:1。
+ */
 const lineLabel: CSSProperties = {
   fontSize: 12,
   lineHeight: '16px',
-  color: 'var(--dsw-alias-label-caption, rgba(128, 128, 128, 0.65))',
+  fontWeight: 500,
+  color: 'var(--dsw-alias-label-secondary, #61666b)',
 }
 
 const bodyText: CSSProperties = {
@@ -152,7 +209,7 @@ const senseText: CSSProperties = {
 const errorTextStyle: CSSProperties = {
   ...bodyText,
   flexShrink: 0,
-  color: 'var(--dsw-alias-state-error-primary)',
+  // 颜色在 styles.ts 里用 color-mix 压深/提亮；直接写 error token 在暗色下约 4.2:1。
 }
 
 /** 依据区：展开后在这层内部滚动，浮窗本体不滚（R-UX-008）。 */
@@ -184,8 +241,57 @@ const evidenceMeta: CSSProperties = {
 const footer: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
+  flexWrap: 'wrap',
   gap: 8,
   flexShrink: 0,
+}
+
+/** 追问线程：浮窗内独立滚动，不推动首屏文字（PD-03 R-QUERY-027）。 */
+const followupScroll: CSSProperties = {
+  flex: 1,
+  minHeight: 0,
+  overflowY: 'auto',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 8,
+  paddingTop: 8,
+  borderTop: '1px solid var(--dsw-alias-border-l1)',
+}
+
+const followupTurn: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 3,
+  minWidth: 0,
+}
+
+const followupQuestion: CSSProperties = {
+  color: 'var(--dsw-alias-label-primary)',
+  fontWeight: 500,
+}
+
+const inputRow: CSSProperties = {
+  display: 'flex',
+  alignItems: 'flex-end',
+  gap: 8,
+  flexShrink: 0,
+  paddingTop: 8,
+  borderTop: '1px solid var(--dsw-alias-border-l1)',
+}
+
+const followupInput: CSSProperties = {
+  flex: 1,
+  minWidth: 0,
+  minHeight: 32,
+  maxHeight: 96,
+  resize: 'none',
+  boxSizing: 'border-box',
+  padding: '5px 8px',
+  border: '1px solid var(--dsw-alias-border-l1)',
+  borderRadius: 'var(--dsw-radius-sm, 8px)',
+  background: 'transparent',
+  color: 'var(--dsw-alias-label-primary)',
+  font: '13px/20px var(--dsw-font-family)',
 }
 
 const textButton: CSSProperties = {
@@ -198,6 +304,25 @@ const textButton: CSSProperties = {
   cursor: 'pointer',
   // 空间紧张时让按钮保持自然宽度，压缩发生在可换行的文字上。
   flexShrink: 0,
+}
+
+/** 关闭按钮：28×28 点击区域（PD-03 R-QUERY-024），图形用内联叉号而不是字体字符。 */
+const closeButton: CSSProperties = {
+  ...textButton,
+  width: 28,
+  height: 28,
+  padding: 0,
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+}
+
+function CloseIcon(): React.ReactElement {
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+      <path d="M3 3l8 8M11 3l-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  )
 }
 
 /** 降级标签的悬浮说明：按降级原因一句话说清结果怎么看（R-UX-008）。 */
@@ -327,15 +452,39 @@ function EvidenceList({ result }: { result: ExplainResult }): React.ReactElement
   )
 }
 
+/** 当前面板允许的最大高度：加载/失败保持紧凑，首答后留输入框，追问后再放宽。 */
+function windowHeightFor(panel: PanelView): number {
+  if (panel.phase !== 'ready') return MAX_WINDOW_HEIGHT
+  return panel.turns.length > 0 ? CHAT_WINDOW_HEIGHT : READY_WINDOW_HEIGHT
+}
+
+/** 复制内容：首答两行，加上已完成的追问问答（R-QUERY-027）。 */
+function copyTextOf(panel: PanelView): string {
+  const lines = [`项目义：${panel.sense}`, `通用义：${panel.general}`]
+  for (const turn of panel.turns) {
+    if (turn.phase !== 'ready' || turn.answer.trim() === '') continue
+    lines.push(`追问：${turn.question}`, `回答：${turn.answer}`)
+  }
+  return lines.join('\n')
+}
+
 /** 浮窗。先隐形渲染量出尺寸，定位之后再显示，保证不遮挡选区。 */
-export function FloatWindow({ panel, onClose, onRetry, onToggleExpand }: FloatWindowProps): React.ReactElement {
+export function FloatWindow({
+  panel, onClose, onRetry, onToggleExpand, onFollowup, onRetryFollowup, onSave,
+}: FloatWindowProps): React.ReactElement {
   const ref = useRef<HTMLDivElement>(null)
+  const threadRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
   const [placed, setPlaced] = useState<{ rect: Rect; maxHeight: number } | null>(null)
+  const [draft, setDraft] = useState('')
+  const [saveState, setSaveState] = useState<'idle' | 'confirm' | 'saving' | 'saved' | 'failed'>('idle')
+  const [saveMessage, setSaveMessage] = useState('')
 
   useLayoutEffect(() => {
     const element = ref.current
     if (element === null) return
-    const size: Size = { width: element.offsetWidth, height: Math.min(element.offsetHeight, MAX_WINDOW_HEIGHT) }
+    const maxHeight = windowHeightFor(panel)
+    const size: Size = { width: element.offsetWidth, height: Math.min(element.offsetHeight, maxHeight) }
     const placement = placeWindow(panel.selection, size, viewportOf())
     setPlaced(current => {
       if (current !== null
@@ -348,6 +497,60 @@ export function FloatWindow({ panel, onClose, onRetry, onToggleExpand }: FloatWi
     })
   }, [panel])
 
+  // 追问线程有新内容时贴到底部；只滚浮窗内部，不碰对话区。
+  useEffect(() => {
+    const element = threadRef.current
+    if (element !== null) element.scrollTop = element.scrollHeight
+  }, [panel.turns])
+
+  const busy = panel.turns.some(turn => turn.phase === 'loading')
+  const atLimit = panel.turns.length >= MAX_FOLLOWUPS
+  const canSubmit = draft.trim() !== '' && !busy && !atLimit
+  const saveLabel = saveState === 'confirm'
+    ? '确认写入历史'
+    : saveState === 'saving'
+      ? '正在创建…'
+      : saveState === 'saved'
+        ? '已创建会话'
+        : saveState === 'failed'
+          ? '重试保存'
+          : '在新会话继续'
+
+  const autoGrow = (element: HTMLTextAreaElement): void => {
+    element.style.height = 'auto'
+    element.style.height = `${Math.min(Math.max(element.scrollHeight, 32), 96)}px`
+  }
+
+  const submit = (): void => {
+    const question = draft.trim()
+    if (question === '' || question.length > MAX_QUESTION_LENGTH || !canSubmit) return
+    onFollowup(question)
+    setDraft('')
+    if (inputRef.current !== null) {
+      inputRef.current.value = ''
+      autoGrow(inputRef.current)
+    }
+  }
+
+  const requestSave = async (): Promise<void> => {
+    if (saveState === 'saving' || saveState === 'saved') return
+    if (saveState !== 'confirm') {
+      setSaveState('confirm')
+      setSaveMessage('再点一次确认：会创建新会话并写入会话历史。')
+      return
+    }
+    setSaveState('saving')
+    setSaveMessage('')
+    try {
+      const result = await onSave()
+      setSaveState('saved')
+      setSaveMessage(`已创建会话「${result.title}」，可在左侧会话列表继续。`)
+    } catch (error) {
+      setSaveState('failed')
+      setSaveMessage(error instanceof Error ? error.message : '保存失败：请稍后重试。')
+    }
+  }
+
   const degraded = panel.degradedReason !== undefined || panel.result?.degraded === true
   // 降级标签的悬浮说明：有原因按原因，异常缺原因时给通用说明。
   const degradedTitle = panel.degradedReason === undefined
@@ -355,13 +558,14 @@ export function FloatWindow({ panel, onClose, onRetry, onToggleExpand }: FloatWi
     : degradedHints[panel.degradedReason] ?? degradedHintFallback
   const isReady = panel.phase === 'ready'
   const evidenceCount = panel.result?.evidence.length ?? 0
+  const maxHeight = windowHeightFor(panel)
 
   const style: CSSProperties = {
     ...surface,
     left: placed?.rect.left ?? 0,
     top: placed?.rect.top ?? 0,
     visibility: placed === null ? 'hidden' : 'visible',
-    maxHeight: Math.min(MAX_WINDOW_HEIGHT, placed?.maxHeight ?? MAX_WINDOW_HEIGHT),
+    maxHeight: Math.min(maxHeight, placed?.maxHeight ?? maxHeight),
     // 整窗不再滚动：依据展开后只滚依据区，首屏文字固定（R-UX-008）。
     overflow: 'hidden',
   }
@@ -373,12 +577,13 @@ export function FloatWindow({ panel, onClose, onRetry, onToggleExpand }: FloatWi
         {/* kind 在 meta / done 之后才有值；加载相位同样渲染（由 index.tsx 提前填入）。 */}
         {panel.kind === undefined ? null : <span data-dsh-projdict="kind" style={tag}>{panel.kind}</span>}
         {degraded ? (
-          <span data-dsh-projdict="degraded" style={tag} title={degradedTitle}>
+          <span data-dsh-projdict="degraded" style={degradedTag} title={degradedTitle}>
+            <WarningIcon />
             {panel.degradedReason ?? '降级'}
           </span>
         ) : null}
-        <button type="button" data-dsh-projdict="close" style={textButton} onClick={onClose} aria-label="关闭">
-          ×
+        <button type="button" data-dsh-projdict="close" style={closeButton} onClick={onClose} aria-label="关闭">
+          <CloseIcon />
         </button>
       </div>
 
@@ -406,17 +611,123 @@ export function FloatWindow({ panel, onClose, onRetry, onToggleExpand }: FloatWi
               </div>
             </>
           ) : null}
-          {isReady ? (
-            <div style={footer}>
-              <button type="button" data-dsh-projdict="expand" style={textButton} onClick={onToggleExpand}>
-                {panel.expanded ? '收起' : `依据（${evidenceCount}）`}
-              </button>
-              <CopyButton
-                text={`项目义：${panel.sense}\n通用义：${panel.general}`}
-                ariaLabel="复制项目义与通用义"
-                hook="copy"
-              />
+          {isReady && panel.turns.length > 0 ? (
+            <div
+              ref={threadRef}
+              data-dsh-projdict="followup-thread"
+              style={followupScroll}
+              aria-live="polite"
+            >
+              {panel.turns.map((turn, index) => (
+                <div key={index} data-dsh-projdict="followup-turn" style={followupTurn}>
+                  <div style={followupQuestion}>
+                    <span style={lineLabel}>追问</span>
+                    {' '}
+                    {turn.question}
+                  </div>
+                  {turn.phase === 'loading' ? <div style={lineLabel}>正在回答…</div> : null}
+                  {turn.phase === 'failed' ? (
+                    <>
+                      <div data-dsh-projdict="followup-error" style={errorTextStyle}>
+                        {turn.errorText ?? '追问失败'}
+                      </div>
+                      <div>
+                        <button
+                          type="button"
+                          data-dsh-projdict="followup-retry"
+                          style={textButton}
+                          onClick={() => onRetryFollowup(index)}
+                        >
+                          重试
+                        </button>
+                      </div>
+                    </>
+                  ) : null}
+                  {turn.phase === 'ready' && turn.answer !== '' ? (
+                    <div style={bodyText}>{turn.answer}</div>
+                  ) : null}
+                </div>
+              ))}
             </div>
+          ) : null}
+
+          {isReady && !atLimit && panel.kind !== undefined ? (
+            <div style={inputRow}>
+              <textarea
+                ref={inputRef}
+                data-dsh-projdict="followup-input"
+                style={followupInput}
+                rows={1}
+                maxLength={MAX_QUESTION_LENGTH}
+                placeholder="追问这个词…"
+                aria-label="追问"
+                aria-disabled={busy}
+                value={draft}
+                readOnly={busy}
+                onChange={(event) => {
+                  setDraft(event.currentTarget.value)
+                  autoGrow(event.currentTarget)
+                }}
+                onKeyDown={(event) => {
+                  // 中文输入法组合期间按 Enter 只是选词，不能当发送（review #1）。
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return
+                  if (event.key === 'Enter' && !event.shiftKey) {
+                    event.preventDefault()
+                    submit()
+                  }
+                }}
+              />
+              <button
+                type="button"
+                data-dsh-projdict="followup-send"
+                style={{ ...textButton, opacity: canSubmit ? 1 : 0.5 }}
+                disabled={!canSubmit}
+                onClick={submit}
+              >
+                发送
+              </button>
+            </div>
+          ) : null}
+
+          {isReady && atLimit ? (
+            <div data-dsh-projdict="followup-limit" style={lineLabel}>已到追问上限（{MAX_FOLLOWUPS} 轮）</div>
+          ) : null}
+
+          {isReady ? (
+            <>
+              <div style={footer}>
+                <button type="button" data-dsh-projdict="expand" style={textButton} onClick={onToggleExpand}>
+                  {panel.expanded ? '收起' : `依据（${evidenceCount}）`}
+                </button>
+                <CopyButton
+                  text={copyTextOf(panel)}
+                  ariaLabel="复制项目义、通用义与已完成的追问"
+                  hook="copy"
+                />
+                {panel.canSave ? (
+                  <button
+                    type="button"
+                    data-dsh-projdict="save"
+                    style={textButton}
+                    disabled={saveState === 'saving' || saveState === 'saved'}
+                    onClick={() => { void requestSave() }}
+                  >
+                    {saveLabel}
+                  </button>
+                ) : null}
+              </div>
+              {saveMessage === '' ? null : (
+                <div
+                  data-dsh-projdict="save-note"
+                  data-tone={saveState === 'failed' ? 'error' : undefined}
+                  role="status"
+                  aria-live="polite"
+                  style={saveState === 'failed' ? errorTextStyle : lineLabel}
+                >
+                  {saveMessage}
+                </div>
+              )}
+            </>
           ) : null}
         </>
       )}

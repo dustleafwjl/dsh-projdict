@@ -65,6 +65,37 @@ export interface ExplainRequest {
   messageText: string
 }
 
+/** 一次已完成的追问，用于让 Host 理解上下文（PD-03 R-QUERY-026）。 */
+export interface FollowupTurn {
+  question: string
+  answer: string
+}
+
+/** 追问请求：首答字段 + 本次问题 + 已完成历史。请求体仍不含文件路径。 */
+export interface FollowupRequest {
+  sessionId: string
+  text: string
+  insideCodeBlock: boolean
+  messageText: string
+  /** 首答已识别的来源类型。 */
+  kind: SourceKind
+  /** 首答的项目义与通用义，作为追问的语境。 */
+  projectSense: string
+  generalSense: string
+  /** 首答依据的定位；追问不重新核对，只用于提示模型不要偏离。 */
+  evidence: Evidence[]
+  /** 本次追问，去首尾空白后 1–500 字符。 */
+  question: string
+  /** 已完成的追问，最多 2 轮。 */
+  history: FollowupTurn[]
+}
+
+/** 追问响应事件；普通文本流，不进入三行解析。 */
+export type FollowupEvent =
+  | { type: 'answer'; delta: string }
+  | { type: 'answer-done'; answer: string }
+  | { type: 'error'; message: string }
+
 /** 响应是 SSE，每条事件的 `event` 等于它的 `type`，`data` 是整个事件的 JSON。 */
 export type ExplainEvent =
   | {

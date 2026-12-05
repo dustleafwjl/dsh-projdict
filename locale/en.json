@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Project dictionary",
+    "description": "Select a term in a conversation to see what it means in this project, with a general sense and traceable evidence.",
+    "detail": "docs/DETAIL.md"
+  }
+}

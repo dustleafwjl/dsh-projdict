@@ -1,6 +1,8 @@
-// DST-018：构建产物里没有写操作与浏览器本地存储（静态检查）。
-// 对应规格 R-COMMON-003（解释不落盘）与 AC-008；PD-02 R-UX-006/011 增加的唯一合法写操作
+// DST-018 / DST-117：构建产物里没有写操作与浏览器本地存储（静态检查）。
+// 对应规格 R-COMMON-003（解释不落盘）与 AC-009；PD-02 R-UX-006 增加的唯一合法写操作
 // 是用户点击「复制」时的本机剪贴板写入（navigator.clipboard.writeText），单独放行。
+// PD-03 的「保存为新会话」是用户二次确认后的显式动作：它调用宿主会话服务写新会话，
+// 不写工作区文件、不使用浏览器存储；本检查仍守住 Host 无文件写入与 Client 无浏览器存储。
 // 工作目录：containers/dsh-projdict（先 pnpm build，再 pnpm test）。
 
 import test from 'node:test'
