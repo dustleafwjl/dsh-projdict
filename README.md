@@ -3,7 +3,10 @@
 DSH（DeepSeek Harness）插件：**划词项目义**。在对话里选中一个词，浮窗首屏先告诉你它**在当前项目里**指什么，
 再给一句通用义；依据可展开，文件路径与行号可核对。
 
-- 项目上下文自动获取，零配置可用：当前会话绑定的工作区、项目术语表、项目元文件、定义或引用检索、会话近轮。
+In English: select a term in a DSH conversation to see what it means in this project first, then a general sense.
+Evidence is expandable and carries a file path and line number you can check.
+
+- 项目上下文自动获取，无需填写插件配置：当前会话绑定的工作区、项目术语表、项目元文件、定义或引用检索、会话近轮。
 - 解释走独立通道：默认不建会话、不写主会话、不写任何文件、不用浏览器本地存储。
 - 首答后可在浮窗里继续追问（最多两轮）；需要长期讨论时，可二次确认「在新会话继续」，把当前浮窗里可见的内容写入一个新会话。
 - **不依赖 dsh-loupe，也不依赖任何其他插件或外部服务**。只借鉴了「划词入口 + 轻量浮窗」这一类交互做法；
@@ -13,11 +16,15 @@ DSH（DeepSeek Harness）插件：**划词项目义**。在对话里选中一个
 
 ## 安装
 
+桌面端：打开 **插件** 页 → **添加插件**，输入 `dsh-projdict`，安装后点 **立即启用**。
+
+命令行（`dsh web` 或自定义 profile）：
+
 ```text
-dsh plugin --profile <profile> add <包名或本地路径>
+dsh plugin --profile <profile> add dsh-projdict
 ```
 
-本地联调用 `link:` 指向本目录；装好后需要重启 DSH（清单在进程内缓存）。
+本地联调：把包名换成插件目录路径（或 `link:<插件目录>`）；装好后需要重启 DSH（清单在进程内缓存）。
 
 插件只有一项运行时要求：当前 profile 里已经配好默认模型（DSH 自己的模型设置）。
 
@@ -117,4 +124,4 @@ pnpm test       # node --test，断言打在构建产物上
 ```
 
 Host 入口是 `lib/index.js`，Client 入口是 `lib/client.js`（`window.__ModuleLoader__.load` 包装）。
-测试用例见插件仓库的 `test/`；过程文档在研发 harness 仓库的 `docs/features/PD-01-project-sense/`。
+测试用例见 `test/`；研发过程文档不在本仓库。

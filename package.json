@@ -1,7 +1,7 @@
 {
   "name": "dsh-projdict",
   "version": "0.1.0",
-  "description": "Project dictionary for DeepSeek Harness: select a term in a conversation and get its meaning in the current project first, with a general sense and evidence you can trace. / 项目词典：划词后首屏给出该词在当前项目里的意思，附通用义与可追溯的依据。",
+  "description": "Select a term in a DSH conversation to see what it means in this project, with a general sense and traceable evidence. / 在 DSH 对话里选中一个词，先给出它在当前项目中的含义，再给通用义与可核对依据。",
   "type": "module",
   "main": "lib/index.js",
   "icon": "./icon.svg",
@@ -34,7 +34,16 @@
     "selection",
     "projdict"
   ],
-  "license": "UNLICENSED",
+  "license": "MIT",
+  "author": "wangjianglin",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dustleafwjl/dsh-projdict.git"
+  },
+  "homepage": "https://github.com/dustleafwjl/dsh-projdict#readme",
+  "bugs": {
+    "url": "https://github.com/dustleafwjl/dsh-projdict/issues"
+  },
   "engines": {
     "node": ">=22.19.0",
     "dsh": ">=0.2.2-rc.5 <0.3.0"
