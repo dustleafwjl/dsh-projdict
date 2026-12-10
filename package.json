@@ -1,6 +1,6 @@
 {
   "name": "dsh-projdict",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Select a term in a DSH conversation to see what it means in this project, with a general sense and traceable evidence. / 在 DSH 对话里选中一个词，先给出它在当前项目中的含义，再给通用义与可核对依据。",
   "type": "module",
   "main": "lib/index.js",
