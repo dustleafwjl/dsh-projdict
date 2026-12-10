@@ -28,6 +28,8 @@ dsh plugin --profile <profile> add dsh-projdict
 
 插件只有一项运行时要求：当前 profile 里已经配好默认模型（DSH 自己的模型设置）。
 
+最低支持 DSH `0.2.2-alpha.3`。依据：本插件注入 `workingDirectory`（`@deepseek-ai/dsh-working-directory` 自 `0.2.1-alpha.2` 起提供），并使用可扩展的 `llm.stream` 请求用途 `LlmRequestPurposeMap`（`0.2.2-alpha.3` 首次提供；`0.2.2-alpha.2` 的 `purpose` 只接受内置值）。取两者较高者为下限；开发与验证基线是 `0.2.2-rc.5`。
+
 ## 用法
 
 1. 在对话区用鼠标选中文字（1–2000 字符，不跨消息节点）。
