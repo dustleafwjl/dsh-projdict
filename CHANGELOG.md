@@ -4,6 +4,7 @@
 
 - 降低 DSH 最低版本要求：`engines.dsh` 从 `>=0.2.2-rc.5 <0.3.0` 放宽到 `>=0.2.2-alpha.3 <0.3.0`。
 - `peerDependencies` 增加 DSH `0.2.2-alpha.3` 所用的 `@deepseek-ai/cordis ~4.0.6-alpha.2` 与 `@deepseek-ai/schemastery ~3.18.6-alpha.2` 分支，同时继续覆盖 `0.2.2-rc.1` 起的 `4.1.0` / `3.19.0`。
+- 依据见 `README.md` 的“最低支持 DSH `0.2.2-alpha.3`”一段。
 - 无功能变更；Host/Client 代码与 `0.1.0` 相同。
 
 ## 0.1.0 — 2026-12-09
